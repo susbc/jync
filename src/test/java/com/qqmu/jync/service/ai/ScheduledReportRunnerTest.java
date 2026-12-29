@@ -7,6 +7,7 @@ import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.ArgumentMatchers.nullable;
 import static org.mockito.Mockito.lenient;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.timeout;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
@@ -22,6 +23,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
@@ -131,6 +133,11 @@ class ScheduledReportRunnerTest {
                 .thenReturn(new AlertNotifier.Delivery(Instant.now(), true, null));
         lenient().when(emailNotifier.deliverQuiet(any(), anyString(), anyString()))
                 .thenReturn(new AlertEmailNotifier.Delivery(Instant.now(), true, null));
+    }
+
+    @AfterEach
+    void stopWorker() {
+        runner.shutdown();
     }
 
     private ScheduledReport report() {
@@ -418,14 +425,11 @@ class ScheduledReportRunnerTest {
         when(reports.findById(7L)).thenReturn(Optional.of(r));
         CountDownLatch firstEntered = new CountDownLatch(1);
         CountDownLatch release = new CountDownLatch(1);
-        CountDownLatch secondEntered = new CountDownLatch(1);
         AtomicInteger calls = new AtomicInteger();
         when(notifier.deliverQuiet(anyString(), any(), any(), anyString())).thenAnswer(inv -> {
             if (calls.incrementAndGet() == 1) {
                 firstEntered.countDown();
                 release.await(5, TimeUnit.SECONDS);
-            } else {
-                secondEntered.countDown();
             }
             return new AlertNotifier.Delivery(Instant.now(), true, null);
         });
@@ -433,16 +437,24 @@ class ScheduledReportRunnerTest {
         assertThat(runner.queueReport(r)).isTrue();
         assertThat(firstEntered.await(5, TimeUnit.SECONDS)).isTrue();
         ZoneId zone = ZoneId.of("UTC");
-        ZonedDateTime now = ZonedDateTime.now(zone);
-        runner.enqueueScheduled(r, "SCHEDULE", "WEEKLY", "2026-W52", now, zone);
+        ZonedDateTime anchor = ZonedDateTime.of(2026, 12, 21, 9, 30, 0, 0, zone);
+        runner.enqueueScheduled(r, "SCHEDULE", "WEEKLY", "2026-W52", anchor, zone);
         release.countDown();
 
-        assertThat(secondEntered.await(5, TimeUnit.SECONDS)).isTrue();
+        awaitSuccessfulOutcome("SCHEDULE", "WEEKLY", "2026-W52");
+        assertThat(calls.get()).isEqualTo(2);
     }
 
+    // The notifier returns before the period marker is written. Wait for the outcome
+    // recorded after both operations before inspecting the marker and delivery counts.
+    private void awaitSuccessfulOutcome(String trigger, String period, String token) {
+        verify(reports, timeout(5000)).recordOutcome(eq(7L), eq(trigger), eq(period), eq(token),
+                any(), eq(true), eq("ai.report.sent"), any(), eq(false),
+                org.mockito.ArgumentMatchers.isNull());
+    }
 
     @Test
-    void aScheduledPartialRetryBypassesTheMarkerAndSendsOnlyTheFailedChannel() throws Exception {
+    void aScheduledPartialRetryBypassesTheMarkerAndSendsOnlyTheFailedChannel() {
         ScheduledReport r = report();
         r.setEmailEnabled(true);
         r.setRetryToken("2026-W52");
@@ -452,23 +464,15 @@ class ScheduledReportRunnerTest {
         SmtpSettings email = new SmtpSettings("smtp.example.com", 587, SmtpSecurity.STARTTLS,
                 null, null, "jync@example.com", List.of("ops@example.com"));
         when(snapshot.emailSettingsOrNull()).thenReturn(email);
-        CountDownLatch sent = new CountDownLatch(1);
-        when(emailNotifier.deliverQuiet(any(), anyString(), anyString())).thenAnswer(inv -> {
-            sent.countDown();
-            return new AlertEmailNotifier.Delivery(Instant.now(), true, null);
-        });
         ZoneId zone = ZoneId.of("UTC");
         ZonedDateTime anchor = ZonedDateTime.of(2026, 12, 21, 9, 30, 0, 0, zone);
 
         runner.enqueueScheduled(r, "RETRY", "WEEKLY", "2026-W52", anchor, zone);
 
-        assertThat(sent.await(5, TimeUnit.SECONDS)).isTrue();
+        awaitSuccessfulOutcome("RETRY", "WEEKLY", "2026-W52");
         verify(notifier, never()).deliverQuiet(anyString(), any(), any(), anyString());
         verify(emailNotifier).deliverQuiet(eq(email), anyString(), anyString());
         verify(settings).putValue("ai.digest.report.last-sent.7", "2026-W52");
-        verify(reports).recordOutcome(eq(7L), eq("RETRY"), eq("WEEKLY"), eq("2026-W52"),
-                any(), eq(true), eq("ai.report.sent"), any(), eq(false),
-                org.mockito.ArgumentMatchers.isNull());
     }
 
     @Test
@@ -484,14 +488,14 @@ class ScheduledReportRunnerTest {
         ZonedDateTime anchor = ZonedDateTime.of(2026, 12, 21, 9, 30, 0, 0, zone);
         runner.enqueueScheduled(report(), "SCHEDULE", "WEEKLY", "2026-W52", anchor, zone);
 
-        verify(claims, org.mockito.Mockito.timeout(5000)).claim(eq(7L), eq("2026-W52"),
+        verify(claims, timeout(5000)).claim(eq(7L), eq("2026-W52"),
                 anyString());
         verifyNoInteractions(notifier, emailNotifier);
         verify(claims, never()).markSent(any(), anyString(), anyString());
     }
 
     @Test
-    void aCompletedScheduledRunLeavesThePeriodClaimMarkedSent() throws Exception {
+    void aCompletedScheduledRunLeavesThePeriodClaimMarkedSent() {
         ScheduledReportClaimStore claims =
                 org.mockito.Mockito.mock(ScheduledReportClaimStore.class);
         when(claims.claim(eq(7L), eq("2026-W52"), anyString())).thenReturn(true);
@@ -499,19 +503,14 @@ class ScheduledReportRunnerTest {
                 runner, "claimStore", claims);
         ScheduledReport r = report();
         when(reports.findById(7L)).thenReturn(Optional.of(r));
-        CountDownLatch sent = new CountDownLatch(1);
-        when(notifier.deliverQuiet(anyString(), any(), any(), anyString())).thenAnswer(inv -> {
-            sent.countDown();
-            return new AlertNotifier.Delivery(Instant.now(), true, null);
-        });
         ZoneId zone = ZoneId.of("UTC");
         ZonedDateTime anchor = ZonedDateTime.of(2026, 12, 21, 9, 30, 0, 0, zone);
 
         runner.enqueueScheduled(r, "SCHEDULE", "WEEKLY", "2026-W52", anchor, zone);
 
-        assertThat(sent.await(5, TimeUnit.SECONDS)).isTrue();
-        verify(claims, org.mockito.Mockito.timeout(5000))
+        verify(claims, timeout(5000))
                 .markSent(eq(7L), eq("2026-W52"), anyString());
+        verify(notifier).deliverQuiet(anyString(), any(), any(), anyString());
         verify(claims, never()).release(eq(7L), eq("2026-W52"), anyString());
     }
 
@@ -544,30 +543,26 @@ class ScheduledReportRunnerTest {
     }
 
     @Test
-    void aCrossPeriodRetryDoesNotOverwriteTheCurrentPeriodMarker() throws Exception {
+    void aCrossPeriodRetryDoesNotOverwriteTheCurrentPeriodMarker() {
         ScheduledReport r = report();
         r.setRetryToken("2026-W51");
         when(reports.findById(7L)).thenReturn(Optional.of(r));
-        CountDownLatch sent = new CountDownLatch(1);
-        when(notifier.deliverQuiet(anyString(), any(), any(), anyString())).thenAnswer(inv -> {
-            sent.countDown();
-            return new AlertNotifier.Delivery(Instant.now(), true, null);
-        });
         ZoneId zone = ZoneId.of("UTC");
         ZonedDateTime anchor = ZonedDateTime.of(2026, 12, 14, 9, 30, 0, 0, zone);
 
         runner.enqueueScheduled(r, "RETRY", "WEEKLY", "2026-W51", anchor, zone, false);
 
-        assertThat(sent.await(5, TimeUnit.SECONDS)).isTrue();
+        awaitSuccessfulOutcome("RETRY", "WEEKLY", "2026-W51");
+        verify(notifier).deliverQuiet(anyString(), any(), any(), anyString());
         verify(settings, never()).putValue(anyString(), anyString());
     }
 
     @Test
-    void theDispatcherStillRunsAPartialRetryWhenThePeriodMarkerMatches()
-            throws Exception {
+    void theDispatcherStillRunsAPartialRetryWhenThePeriodMarkerMatches() {
         ScheduledReport r = report();
         r.setId(7L);
         r.setPeriod("DAILY");
+        r.setZone("UTC");
         r.setSendTime("00:00");
         r.setEmailEnabled(true);
         r.setRetryChannels("EMAIL");
@@ -583,15 +578,10 @@ class ScheduledReportRunnerTest {
         SmtpSettings email = new SmtpSettings("smtp.example.com", 587, SmtpSecurity.STARTTLS,
                 null, null, "jync@example.com", List.of("ops@example.com"));
         when(snapshot.emailSettingsOrNull()).thenReturn(email);
-        CountDownLatch sent = new CountDownLatch(1);
-        when(emailNotifier.deliverQuiet(any(), anyString(), anyString())).thenAnswer(inv -> {
-            sent.countDown();
-            return new AlertEmailNotifier.Delivery(Instant.now(), true, null);
-        });
 
         runner.checkScheduledReports();
 
-        assertThat(sent.await(5, TimeUnit.SECONDS)).isTrue();
+        awaitSuccessfulOutcome("RETRY", "DAILY", token);
         verify(notifier, never()).deliverQuiet(anyString(), any(), any(), anyString());
         verify(emailNotifier).deliverQuiet(eq(email), anyString(), anyString());
     }
