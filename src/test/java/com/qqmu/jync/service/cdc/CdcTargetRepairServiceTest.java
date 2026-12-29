@@ -1,6 +1,7 @@
 package com.qqmu.jync.service.cdc;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatObject;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.argThat;
@@ -34,6 +35,7 @@ import com.qqmu.jync.model.Project;
 import com.qqmu.jync.model.SyncTargetKind;
 import com.qqmu.jync.service.connection.DataSourceManager;
 import com.qqmu.jync.service.converter.GenericSqlDialect;
+import com.qqmu.jync.service.converter.OracleDialect;
 import com.qqmu.jync.service.metadata.MetadataReader;
 import com.qqmu.jync.service.sync.SyncContext;
 import com.qqmu.jync.service.sync.SyncEngine;
@@ -97,6 +99,26 @@ class CdcTargetRepairServiceTest {
     void tearDown() throws Exception {
         sourceConn.close();
         targetConn.close();
+    }
+
+    @Test
+    void idleProbeResolvesOracleNamesWithoutFoldingQuotedTablesTogether() throws Exception {
+        targetCfg.setType(DatabaseType.ORACLE);
+        MetadataReader catalog = mock(MetadataReader.class);
+        when(catalog.listTableNames(any(), any())).thenReturn(List.of("ORA_ORDERS"));
+        OracleDialect dialect = new OracleDialect();
+        SyncContext folded = ctx().toBuilder().targetType(DatabaseType.ORACLE)
+                .targetDialect(dialect).targetReader(catalog).build();
+        folded.getConfig().getTables().add("ora_orders");
+        SyncContext quoted = folded.toBuilder()
+                .targetDialect(dialect.withPreserveIdentifierCase(true)).build();
+
+        assertThatObject(service.detectMissingTarget(folded)).isNull();
+        assertThatObject(service.detectMissingTarget(quoted)).isNotNull();
+
+        when(catalog.listTableNames(any(), any())).thenReturn(List.of("ora_orders"));
+        assertThatObject(service.detectMissingTarget(quoted)).isNull();
+        assertThatObject(service.detectMissingTarget(folded)).isNotNull();
     }
 
     @Test

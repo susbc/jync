@@ -10,6 +10,7 @@ import java.sql.SQLException;
 import java.sql.Statement;
 import java.sql.Types;
 import java.time.Duration;
+import java.time.OffsetDateTime;
 
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
@@ -100,13 +101,15 @@ class SqlServerToOpenGaussIT {
         try (Connection tgt = OpenGaussSupport.jdbc();
              Statement st = tgt.createStatement();
              ResultSet rs = st.executeQuery("SELECT \"uid\" AS uid, \"price\"::text AS price,"
-                     + " \"at\"::text AS at, \"payload\" AS payload,"
+                     + " \"at\", \"payload\" AS payload,"
                      + " octet_length(\"shape\") AS shape_len FROM \"" + target + "\"")) {
             assertThat(rs.next()).isTrue();
             assertThat(rs.getString("uid")).isEqualToIgnoringCase(
                     "0F8FAD5B-D9CB-469F-A165-70867728950E");
             assertThat(rs.getString("price")).isEqualTo("12.3400");
-            assertThat(rs.getString("at")).contains("2026-10-22 08:30:00");
+            // TIMESTAMPTZ displays in the session zone. Verify the original instant.
+            assertThat(rs.getTimestamp("at").toInstant())
+                    .isEqualTo(OffsetDateTime.parse("2026-10-22T08:30:00+08:00").toInstant());
             assertThat(rs.getString("payload")).contains("中");
             assertThat(rs.getInt("shape_len")).isPositive();
         }

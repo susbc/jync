@@ -52,10 +52,10 @@ BOOT
 )")
 
 gsql() {
-    docker exec -i "$container" gsql -p 5432 -d postgres -v ON_ERROR_STOP=1 "$@"
+    docker exec -i "$container" gsql -p 5432 -d "$1" -v ON_ERROR_STOP=1 "${@:2}"
 }
 deadline=$((SECONDS + 180))
-until gsql -A -t -c 'SHOW wal_level' 2>/dev/null | grep -qx logical; do
+until gsql postgres -A -t -c 'SHOW wal_level' 2>/dev/null | grep -qx logical; do
     if (( SECONDS >= deadline )) || [[ $(docker inspect -f '{{.State.Running}}' "$container") != true ]]; then
         echo "GaussDB did not become ready with logical decoding" >&2
         docker logs --tail 100 "$container" >&2
@@ -64,9 +64,13 @@ until gsql -A -t -c 'SHOW wal_level' 2>/dev/null | grep -qx logical; do
     sleep 2
 done
 
-gsql <<<"CREATE USER jync_app WITH REPLICATION PASSWORD '$password';"
-gsql -c "CREATE DATABASE jync_a OWNER jync_app DBCOMPATIBILITY = 'A';"
-gsql -c "CREATE DATABASE jync_pg OWNER jync_app DBCOMPATIBILITY = 'PG';"
+gsql postgres <<<"CREATE USER jync_app WITH REPLICATION PASSWORD '$password';"
+gsql postgres -c "CREATE DATABASE jync_a OWNER jync_app DBCOMPATIBILITY = 'A';"
+gsql postgres -c "CREATE DATABASE jync_pg OWNER jync_app DBCOMPATIBILITY = 'PG';"
+# GaussDB keeps the public schema owned by omm even for a database owner.
+for database in jync_a jync_pg; do
+    gsql "$database" -c "GRANT USAGE, CREATE ON SCHEMA public TO jync_app;"
+done
 
 address=$(docker port "$container" 5432/tcp)
 export JYNC_GAUSSDB_IT_URL="jdbc:gaussdb://$address/jync_a"

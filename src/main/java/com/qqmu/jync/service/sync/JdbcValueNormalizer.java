@@ -90,6 +90,11 @@ public final class JdbcValueNormalizer {
             }
             case "MONEY":
             case "SMALLMONEY": {
+                // SQL Server returns four fractional digits. The localized PG parser
+                // would treat the decimal point in 12.3400 as a grouping separator.
+                if (sourceType == DatabaseType.SQLSERVER) {
+                    return rs.getBigDecimal(idx);
+                }
                 // pgjdbc renders money with the locale's currency/grouping text
                 // ($1,234.56, 1.234,56 €); getBigDecimal rejects the grouped form, so any
                 // value >= 1000 failed the table. Parse the same text CDC does; fall back

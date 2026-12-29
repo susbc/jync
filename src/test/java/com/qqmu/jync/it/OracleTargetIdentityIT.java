@@ -9,9 +9,9 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
 import java.sql.Types;
-import java.util.List;
-
 import java.time.Duration;
+import java.util.List;
+import java.util.Properties;
 
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
@@ -57,6 +57,7 @@ class OracleTargetIdentityIT {
     private static final OracleContainer ORACLE =
             new OracleContainer(DockerImageName.parse("gvenzl/oracle-free:23"))
                     .withStartupTimeoutSeconds(600);
+    private static final String ORACLE_11_PASSWORD = "jync123";
 
     /**
      * Real 11.2 XE. The testcontainers {@code OracleContainer} is 18c+/PDB-oriented (it pins
@@ -66,7 +67,7 @@ class OracleTargetIdentityIT {
     private static final GenericContainer<?> ORACLE_11 =
             new GenericContainer<>(DockerImageName.parse("gvenzl/oracle-xe:11-slim"))
                     .withExposedPorts(1521)
-                    .withEnv("ORACLE_PASSWORD", "jync123")
+                    .withEnv("ORACLE_PASSWORD", ORACLE_11_PASSWORD)
                     .waitingFor(Wait.forLogMessage(".*DATABASE IS READY TO USE!.*\\n", 1))
                     .withStartupTimeout(Duration.ofSeconds(900));
 
@@ -171,12 +172,22 @@ class OracleTargetIdentityIT {
         assertThat(tableCount("DEF23")).isEqualTo(1);
     }
 
+    private static Connection openOracle11() throws SQLException {
+        ORACLE_11.start();
+        String url = "jdbc:oracle:thin:@//" + ORACLE_11.getHost() + ":"
+                + ORACLE_11.getMappedPort(1521) + "/XE";
+        Properties properties = new Properties();
+        properties.setProperty("user", "SYSTEM");
+        properties.setProperty("password", ORACLE_11_PASSWORD);
+        // 11g XE can reject the runner's region name at login (ORA-01882).
+        // Send the UTC offset for this connection only.
+        properties.setProperty("oracle.jdbc.timezoneAsRegion", "false");
+        return DriverManager.getConnection(url, properties);
+    }
+
     @Test
     void notNullColumnCarryingADefaultExecutesOnOracle11() throws SQLException {
-        ORACLE_11.start();
-        String url11 = "jdbc:oracle:thin:@//" + ORACLE_11.getHost() + ":"
-                + ORACLE_11.getMappedPort(1521) + "/XE";
-        try (Connection c11 = DriverManager.getConnection(url11, "SYSTEM", "jync123")) {
+        try (Connection c11 = openOracle11()) {
             dropTableQuietly(c11, "DEF11");
 
             String ddl = legacy.getCreateTableSql(defaultsTable("def11"), null, "DEF11",
@@ -259,10 +270,7 @@ class OracleTargetIdentityIT {
 
     @Test
     void elevenGTargetIsDetectedAndRunsTheSequenceTriggerEmulationEndToEnd() throws SQLException {
-        ORACLE_11.start();
-        String url11 = "jdbc:oracle:thin:@//" + ORACLE_11.getHost() + ":"
-                + ORACLE_11.getMappedPort(1521) + "/XE";
-        try (Connection c11 = DriverManager.getConnection(url11, "SYSTEM", "jync123")) {
+        try (Connection c11 = openOracle11()) {
 
             // The gate's input: the driver must report 11 against a real 11.2 server.
             assertThat(c11.getMetaData().getDatabaseMajorVersion()).isEqualTo(11);

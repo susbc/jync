@@ -269,6 +269,12 @@ public class DataSourceManager {
             hikari.setMinimumIdle(1);
             hikari.setConnectionTimeout(connectTimeoutMs);
             hikari.setValidationTimeout(Math.min(5_000, connectTimeoutMs));
+            // The SQL JDBC driver rejects setReadOnly(false), which Hikari otherwise
+            // calls during connection setup because the driver starts in read-only mode.
+            if (config.effectiveType() == DatabaseType.ELASTICSEARCH
+                    || DatabaseType.ELASTICSEARCH.getDriverClassName().equals(driverClass)) {
+                hikari.setReadOnly(true);
+            }
             if (config.effectiveType() == DatabaseType.IOTDB) {
                 // IoTDB's Connection.isValid only checks the client-side closed flag; without
                 // an explicit test query Hikari treats dead server connections as alive.

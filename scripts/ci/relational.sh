@@ -46,11 +46,13 @@ start_mysql() {
     local id address
     id=$(MYSQL_ROOT_PASSWORD="$(openssl rand -hex 20)" MYSQL_PASSWORD="$password" \
         docker run -d -p 127.0.0.1::3306 -e MYSQL_ROOT_PASSWORD -e MYSQL_USER="$user" \
-        -e MYSQL_PASSWORD -e MYSQL_DATABASE=test mysql:8.4)
+        -e MYSQL_PASSWORD -e MYSQL_DATABASE=test mysql:8.4 "${@:2}")
     containers+=("$id")
     wait_for_database "$id" sh -c 'MYSQL_PWD="$MYSQL_PASSWORD" mysql -h 127.0.0.1 -u "$MYSQL_USER" test -e "SELECT 1"'
     address=$(docker port "$id" 3306/tcp)
-    export "$1=jdbc:mysql://$address/test?serverTimezone=UTC"
+    # Custom URLs replace the MySQL preset. Count only changed rows so replaying
+    # an unchanged ON DUPLICATE KEY UPDATE reports zero, as in DatabaseType.MYSQL.
+    export "$1=jdbc:mysql://$address/test?serverTimezone=UTC&useAffectedRows=true"
 }
 
 case "${1:-}" in
@@ -66,7 +68,7 @@ case "${1:-}" in
         ;;
     mysql)
         start_mysql JYNC_MYSQL_INC_SRC_URL
-        start_mysql JYNC_MYSQL_INC_DST_URL
+        start_mysql JYNC_MYSQL_INC_DST_URL --local-infile=1
         export JYNC_MYSQL_INC_USER="$user" JYNC_MYSQL_INC_PASSWORD="$password"
         bash scripts/ci/run-it.sh IncrementalParallelIT \
             'IncrementalBulkStagingIT#mysqlCrossServerIncrementalStagingAndGuard'

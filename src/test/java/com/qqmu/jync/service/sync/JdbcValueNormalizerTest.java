@@ -61,10 +61,21 @@ class JdbcValueNormalizerTest {
     }
 
     @Test
-    void moneyReadsAsBigDecimal() throws SQLException {
-        when(rs.getString(1)).thenReturn("12.34");
+    void sqlServerMoneyKeepsAllFourFractionDigitsAndNulls() throws SQLException {
+        when(rs.getString(1)).thenReturn("12.3400");
+        when(rs.getBigDecimal(1)).thenReturn(new BigDecimal("12.3400"));
+        when(rs.getString(2)).thenReturn("-0.0001");
+        when(rs.getBigDecimal(2)).thenReturn(new BigDecimal("-0.0001"));
         assertThat(JdbcValueNormalizer.read(rs, 1, -148, "money", DatabaseType.SQLSERVER))
-                .isEqualTo(new BigDecimal("12.34"));
+                .isEqualTo(new BigDecimal("12.3400"));
+        assertThat(JdbcValueNormalizer.read(rs, 2, -146, "smallmoney", DatabaseType.SQLSERVER))
+                .isEqualTo(new BigDecimal("-0.0001"));
+        assertThat(JdbcValueNormalizer.read(rs, 3, -148, "money", DatabaseType.SQLSERVER))
+                .isNull();
+    }
+
+    @Test
+    void decfloatReadsAsBigDecimal() throws SQLException {
         when(rs.getBigDecimal(1)).thenReturn(new BigDecimal("12.34"));
         assertThat(JdbcValueNormalizer.read(rs, 1, -100001, "DECFLOAT", DatabaseType.DB2))
                 .isEqualTo(new BigDecimal("12.34"));

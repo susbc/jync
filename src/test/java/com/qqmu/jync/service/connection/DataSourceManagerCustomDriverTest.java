@@ -40,8 +40,9 @@ class DataSourceManagerCustomDriverTest {
     void aDriverFromACustomJarCanBuildAHikariPool() throws Exception {
         File jar = jarWithDriver();
         SyncProperties properties = new SyncProperties();
+        DriverLoader loader = new DriverLoader();
         DataSourceManager manager = new DataSourceManager(
-                new DriverLoader(), new CryptoUtil(properties), properties);
+                loader, new CryptoUtil(properties), properties);
         DatabaseConfig config = customConfig(jar);
 
         ClassLoader callerLoader = Thread.currentThread().getContextClassLoader();
@@ -49,6 +50,9 @@ class DataSourceManagerCustomDriverTest {
         assertThatCode(() -> {
             try (HikariDataSource dataSource = manager.createTransientDataSource(config)) {
                 assertThat(dataSource.getJdbcUrl()).isEqualTo("jdbc:dyn://localhost/test");
+                assertThat(dataSource.isReadOnly()).isFalse();
+            } finally {
+                loader.shutdown();
             }
         }).as("a driver only present in the configured jar must not be invisible to Hikari")
                 .doesNotThrowAnyException();
@@ -56,6 +60,32 @@ class DataSourceManagerCustomDriverTest {
         // The swap is scoped to pool creation: leaving the child loader on the caller's
         // thread would leak it into unrelated class loading.
         assertThat(Thread.currentThread().getContextClassLoader()).isSameAs(callerLoader);
+    }
+
+    @Test
+    void elasticsearchPoolsKeepTheDriversRequiredReadOnlyMode() throws Exception {
+        DriverLoader loader = new DriverLoader();
+        SyncProperties properties = new SyncProperties();
+        DataSourceManager manager = new DataSourceManager(loader, new CryptoUtil(properties), properties);
+        DatabaseConfig config = customConfig(jarWithDriver());
+        config.setId(1L);
+        config.setName("es-source");
+        config.setType(DatabaseType.ELASTICSEARCH);
+        config.setCustomUrl("jdbc:es://http://localhost:9200");
+
+        try (HikariDataSource probe = manager.createProbeDataSource(config)) {
+            assertThat(probe.isReadOnly()).isTrue();
+            try (var connection = probe.getConnection()) {
+                assertThat(connection.isReadOnly()).isTrue();
+            }
+            try (var connection = manager.getConnection(config)) {
+                assertThat(connection.isReadOnly()).isTrue();
+                assertThat(connection.getAutoCommit()).isTrue();
+            }
+        } finally {
+            manager.shutdown();
+            loader.shutdown();
+        }
     }
 
     /**
@@ -136,6 +166,9 @@ class DataSourceManagerCustomDriverTest {
                 + "        new Class<?>[]{Connection.class}, (p, m, a) -> {\n"
                 + "          if (m.getName().equals(\"isValid\")) return true;\n"
                 + "          if (m.getName().equals(\"getAutoCommit\")) return true;\n"
+                + "          if (m.getName().equals(\"isReadOnly\")) return url.startsWith(\"jdbc:es:\");\n"
+                + "          if (url.startsWith(\"jdbc:es:\") && m.getName().equals(\"setReadOnly\") && !(boolean)a[0])\n"
+                + "            throw new SQLFeatureNotSupportedException(\"Only read-only mode is supported\");\n"
                 + "          if (m.getName().equals(\"isClosed\")) return false;\n"
                 + "          Class<?> r = m.getReturnType();\n"
                 + "          if (r == boolean.class) return false;\n"
@@ -145,7 +178,7 @@ class DataSourceManagerCustomDriverTest {
                 + "        });\n"
                 + "  }\n"
                 + "  public boolean acceptsURL(String url) {\n"
-                + "    return url != null && url.startsWith(\"jdbc:dyn:\"); }\n"
+                + "    return url != null && (url.startsWith(\"jdbc:dyn:\") || url.startsWith(\"jdbc:es:\")); }\n"
                 + "  public DriverPropertyInfo[] getPropertyInfo(String url, Properties info) {\n"
                 + "    return new DriverPropertyInfo[0]; }\n"
                 + "  public int getMajorVersion() { return 0; }\n"

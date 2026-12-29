@@ -265,7 +265,7 @@ public class CdcTargetRepairService {
                 }
                 String targetTable = ctx.getConfig().targetTableName(sourceTable);
                 if (listed != null && !listed.isEmpty()) {
-                    if (listed.contains(ctx.existingTargetTableKey(targetTable))) {
+                    if (listed.contains(ctx.targetTableKey(targetTable))) {
                         continue;
                     }
                 } else if (TargetTableVerifier.tableExists(target, ctx.getTargetSchema(),

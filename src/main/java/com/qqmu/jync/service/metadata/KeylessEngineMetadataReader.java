@@ -1,5 +1,8 @@
 package com.qqmu.jync.service.metadata;
 
+import java.sql.Connection;
+import java.sql.SQLException;
+
 import org.springframework.stereotype.Component;
 
 import com.qqmu.jync.model.DatabaseType;
@@ -28,6 +31,16 @@ public class KeylessEngineMetadataReader extends GenericMetadataReader {
     @Override
     protected boolean trustsDriverPrimaryKeys() {
         return false;
+    }
+
+    @Override
+    public String resolveDefaultSchema(Connection conn) throws SQLException {
+        // Elasticsearch SQL has no schemas. Its catalog selects a cluster and its
+        // username authenticates the client; neither can qualify an index in SQL.
+        if ("Elasticsearch".equalsIgnoreCase(conn.getMetaData().getDatabaseProductName())) {
+            return null;
+        }
+        return super.resolveDefaultSchema(conn);
     }
 
     /** Built-in databases these engines report as catalog or schema rather than system schemas. */

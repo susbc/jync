@@ -43,6 +43,23 @@ class KeylessEngineMetadataReaderTest {
     }
 
     @Test
+    void elasticsearchNeverUsesTheLoginOrClusterAsAnIndexQualifier() throws Exception {
+        Connection conn = mock(Connection.class);
+        DatabaseMetaData metadata = mock(DatabaseMetaData.class);
+        when(conn.getMetaData()).thenReturn(metadata);
+        when(metadata.getDatabaseProductName()).thenReturn("Elasticsearch");
+        when(metadata.getUserName()).thenReturn("jync_it");
+        KeylessEngineMetadataReader reader = new KeylessEngineMetadataReader();
+
+        assertThat(reader.resolveDefaultSchema(conn)).isNull();
+        when(conn.getCatalog()).thenReturn("cluster");
+        assertThat(reader.resolveDefaultSchema(conn)).isNull();
+
+        when(metadata.getDatabaseProductName()).thenReturn("MySQL");
+        assertThat(reader.resolveDefaultSchema(conn)).isEqualTo("cluster");
+    }
+
+    @Test
     void aDriverReportedPrimaryKeyIsDiscarded() throws Exception {
         ResultSet empty = emptyResultSet();
         ResultSet pkRs = mock(ResultSet.class);
