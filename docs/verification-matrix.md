@@ -115,7 +115,7 @@ mvn -q test -Dtest=ElasticsearchSqlSourceIT -Dapi.version=1.44
 ## 运行脚本
 
 ```bash
-# 默认：MariaDB + ClickHouse 两个容器套件
+# 默认运行 MariaDB、ClickHouse、热调增量和两组 SQL Server CDC 测试
 bash scripts/run-verification-matrix.sh
 
 # 额外跑历史容器套件（Oracle / MySQL / openGauss / SQL Server）
@@ -131,6 +131,16 @@ JYNC_RUN_BENCH=1 bash scripts/pre-release-check.sh
 `run-verification-matrix.sh` 还会在对应环境变量齐全时运行并行/ETL 故障注入与长稳套件、GaussDB COPY/CDC 套件与 `PgBinaryCopyExtendedMatrixIT`。缺少变量时打印 `SKIP` 并列出缺失变量。
 
 向 `main` 或 `dev` 推送代码或提交 PR 时，[`ci.yml`](../.github/workflows/ci.yml) 会运行前端脚本测试和 Maven 单元套件。在 Actions 页面手动运行 CI 并勾选 `run_container_matrix` 才会执行固定容器验证矩阵。性能基准对比仍由本地或发布机设置 `JYNC_RUN_BENCH=1` 后运行发布检查，避免跨硬件比较基线。
+
+### 在 GitHub Actions 运行扩展矩阵
+
+在 **Actions → Extended verification matrix → Run workflow** 选择分支，或执行 `gh workflow run extended-matrix.yml --ref main`。[`extended-matrix.yml`](../.github/workflows/extended-matrix.yml) 只接受手动触发。各任务使用独立的临时运行器和测试库，无需写入仓库密钥。测试会创建和删除表、schema 或索引，请勿接入生产环境。
+
+- 历史容器套件的五个类各自运行。并行增量、故障注入和 BINARY COPY 使用双 PostgreSQL 16 或双 MySQL 8.4，单实例回退单独运行。BINARY COPY 的这个组合覆盖 PostgreSQL 到 PostgreSQL。
+- `IncrementalBulkStagingIT` 按方法分到 PostgreSQL、MySQL、Oracle、SQL Server、达梦和崖山任务。金仓任务另起 MongoDB，崖山任务包含 YStream。
+- Doris 和 Elasticsearch SQL 各自建源库和 PostgreSQL 目标。Elasticsearch 在临时单节点使用内置试用许可，脚本下载同版本的官方 SQL JDBC 驱动并校验 SHA-512。
+
+每个任务的 Summary 列出 Surefire 实际执行数、失败数、错误数和跳过数。缺少报告、零执行、跳过或失败都会导致任务失败，同组其余测试类继续执行。
 
 **首次使用 fork 时**，请先检查 `.github/workflows/` 中的工作流，再打开自己仓库的 **Actions** 页面，按提示启用工作流。推送后核对运行记录的提交 SHA 和触发事件 `push`。手动运行的事件为 `workflow_dispatch`，无法据此确认自动触发已生效。
 

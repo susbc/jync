@@ -1,0 +1,56 @@
+name: Extended verification matrix
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  integration:
+    name: ${{ matrix.suite }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        suite:
+          - MysqlToOracleIT
+          - PostgresToOpenGaussIT
+          - SqlServerToOpenGaussIT
+          - OracleTargetIdentityIT
+          - MetadataStorePostgresIT
+          - parallel
+          - mysql
+          - fallback
+          - binary
+          - oracle
+          - sqlserver
+          - doris
+          - elasticsearch
+          - dm
+          - kingbase
+          - yashan
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: maven
+      - name: Run integration tests
+        env:
+          SUITE: ${{ matrix.suite }}
+        run: |
+          docker info >/dev/null
+          case "$SUITE" in
+            *IT) bash scripts/ci/run-it.sh "$SUITE" ;;
+            parallel|mysql|fallback|binary) bash scripts/ci/relational.sh "$SUITE" ;;
+            oracle|sqlserver) bash scripts/ci/staging.sh "$SUITE" ;;
+            doris|elasticsearch) bash scripts/ci/search.sh "$SUITE" ;;
+            dm) bash scripts/ci/dm.sh ;;
+            kingbase|yashan) bash scripts/ci/vendor.sh "$SUITE" ;;
+            *) exit 2 ;;
+          esac
