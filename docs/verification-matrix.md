@@ -130,11 +130,18 @@ JYNC_RUN_BENCH=1 bash scripts/pre-release-check.sh
 
 `run-verification-matrix.sh` 还会在对应环境变量齐全时运行并行/ETL 故障注入与长稳套件、GaussDB COPY/CDC 套件与 `PgBinaryCopyExtendedMatrixIT`。缺少变量时打印 `SKIP` 并列出缺失变量。
 
-向 `main` 或 `dev` 推送代码或提交 PR 时，[`ci.yml`](../.github/workflows/ci.yml) 会运行前端脚本测试和 Maven 单元套件。在 Actions 页面手动运行 CI 并勾选 `run_container_matrix` 才会执行固定容器验证矩阵。性能基准对比仍由本地或发布机设置 `JYNC_RUN_BENCH=1` 后运行发布检查，避免跨硬件比较基线。
+### 在 GitHub Actions 运行容器矩阵
 
-### 在 GitHub Actions 运行扩展矩阵
+每次推送到 `main` 都会自动触发两个工作流。核对结果时，请在 Actions 中查看同一提交的两条 `push` 记录。
 
-在 **Actions → Extended verification matrix → Run workflow** 选择分支，或执行 `gh workflow run extended-matrix.yml --ref main`。[`extended-matrix.yml`](../.github/workflows/extended-matrix.yml) 只接受手动触发。各任务使用独立的临时运行器和测试库，无需写入仓库密钥。测试会创建和删除表、schema 或索引，请勿接入生产环境。
+- [CI](../.github/workflows/ci.yml) 运行前端脚本测试、Maven 单元套件和固定容器矩阵。固定矩阵的日志会列出 `SKIP` 的可选组，执行结果见同一提交的扩展矩阵。
+- [Extended verification matrix](../.github/workflows/extended-matrix.yml) 运行全部扩展任务，各自使用独立的临时运行器和测试库，无需写入仓库密钥。测试会创建和删除表、schema 或索引，请勿接入生产环境。
+
+推送到 `dev` 和提交 PR 时仍只运行前端脚本测试和 Maven 单元套件。性能基准对比仍由本地或发布机设置 `JYNC_RUN_BENCH=1` 后运行发布检查，避免跨硬件比较基线。
+
+手动复跑固定矩阵时，在 **Actions → CI → Run workflow** 勾选 `run_container_matrix`。手动复跑扩展矩阵时，在 **Actions → Extended verification matrix → Run workflow** 选择分支，或执行 `gh workflow run extended-matrix.yml --ref main`。
+
+### 扩展矩阵覆盖范围
 
 - 历史容器套件的五个类各自运行。并行增量、故障注入和 BINARY COPY 使用双 PostgreSQL 16 或双 MySQL 8.4，单实例回退单独运行。BINARY COPY 的这个组合覆盖 PostgreSQL 到 PostgreSQL。
 - `IncrementalBulkStagingIT` 按方法分到 PostgreSQL、MySQL、Oracle、SQL Server、达梦和崖山任务。金仓任务另起 MongoDB，崖山任务包含 YStream。

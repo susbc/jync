@@ -1,10 +1,9 @@
 #!/usr/bin/env bash
 #
-# Runs the real-database verification matrix locally. Not wired into CI and not
-# part of the default `mvn test` run; *IT classes are opt-in by name.
+# Runs the fixed container matrix locally and in ci.yml. On pushes to main,
+# extended-matrix.yml runs the optional groups in separate jobs.
 #
-# Default suite: the container ITs added in v1.12.0 (MariaDB, ClickHouse) plus the
-# 2.4.x CDC container ITs (SQL Server capture stream and chunked window scan).
+# Default suite: MariaDB, ClickHouse, hot tuning and two SQL Server CDC tests.
 # JYNC_FULL_MATRIX=1 additionally runs the older Oracle / MySQL / openGauss /
 # SQL Server suites.
 #
