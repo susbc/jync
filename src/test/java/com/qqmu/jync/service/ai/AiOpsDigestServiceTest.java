@@ -14,7 +14,6 @@ import static org.mockito.Mockito.when;
 import java.time.Instant;
 import java.time.LocalDate;
 import java.time.ZoneId;
-import java.time.ZonedDateTime;
 import java.util.List;
 import java.util.Locale;
 import java.util.Optional;
@@ -22,6 +21,8 @@ import java.util.Optional;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.ArgumentCaptor;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
@@ -144,15 +145,26 @@ class AiOpsDigestServiceTest {
                 .contains("ai.digest.projects");
     }
 
-    @Test
-    void theSameDayMarkerSuppressesTheScheduledRunButNotAManualOne() {
+    @ParameterizedTest
+    @ValueSource(strings = {"Asia/Shanghai", "UTC"})
+    void theSameDayMarkerSuppressesTheScheduledRunButNotAManualOne(String digestZone) {
+        properties.getAi().setDigestZone(digestZone);
+        // The runner and the digest can have different calendar dates at the same instant.
+        ZoneId zone = ZoneId.of(digestZone);
         when(settings.findValue(AiOpsDigestService.LAST_SENT_KEY))
-                .thenReturn(Optional.of(LocalDate.now().toString()));
+                .thenAnswer(ignored -> Optional.of(LocalDate.now(zone).toString()));
 
         AiOpsDigestService.Result scheduledResult = service.sendDigest(false);
         assertThat(scheduledResult.sent()).isFalse();
         assertThat(scheduledResult.messageKey()).isEqualTo("ai.digest.alreadySent");
         verify(notifier, never()).deliverQuiet(anyString(), any(), any(), anyString());
+        verifyNoInteractions(chat);
+
+        when(notifier.deliverQuiet(anyString(), any(), any(), anyString()))
+                .thenReturn(new AlertNotifier.Delivery(Instant.now(), true, null));
+        assertThat(service.sendDigest(true).sent()).isTrue();
+        verify(notifier).deliverQuiet(anyString(), any(), any(), anyString());
+        verify(settings, never()).putValue(anyString(), anyString());
     }
 
     @Test
