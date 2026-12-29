@@ -3,6 +3,7 @@ package com.qqmu.jync.service.fanout;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+import java.io.RandomAccessFile;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
@@ -103,6 +104,110 @@ class SpoolingEventTransportTest {
         try (var reopened = new SpoolingEventTransport(dir, 3 * frameSize(), mapper)) {
             var sub = reopened.subscribe("drained");
             assertThat(sub.poll(Duration.ZERO)).isEqualTo(commit(1));
+        }
+    }
+
+    @Test
+    void oversizedRecordRejectsTheWholeBatchBeforeAnyTargetReceivesAChunk(@TempDir Path dir)
+            throws Exception {
+        int limit = EventCodec.serialize(commit(1)).length;
+        ChangeEvent tooLarge = row("tx-1", 1L);
+        try (var transport = new SpoolingEventTransport(dir, 1_000_000, limit)) {
+            var first = transport.subscribe("first");
+            var second = transport.subscribe("second");
+            transport.publish(commit(1)); // Exactly at the wire-size limit.
+            assertThatThrownBy(() -> transport.publish(tooLarge))
+                    .isInstanceOf(IllegalStateException.class).hasMessageContaining("record limit");
+            // Put the invalid record beyond the 512-event chunk boundary.
+            var batch = new java.util.ArrayList<>(java.util.Collections.nCopies(512, commit(2)));
+            batch.add(tooLarge);
+            assertThatThrownBy(() -> transport.publishBatch(batch))
+                    .isInstanceOf(IllegalStateException.class).hasMessageContaining("record limit");
+            transport.publishBatch(List.of(commit(3)));
+            for (var sub : List.of(first, second)) {
+                assertThat(sub.poll(Duration.ZERO)).isEqualTo(commit(1));
+                assertThat(sub.poll(Duration.ZERO)).isEqualTo(commit(3));
+                assertThat(sub.poll(Duration.ZERO)).isNull();
+            }
+            assertThat(transport.needsRebaseline()).isFalse();
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void completeOversizedRecordPreservesTheLogAndRequiresRebaseline(boolean largeFile,
+                                                                     @TempDir Path dir)
+            throws Exception {
+        Path log = dir.resolve("legacy.log");
+        int limit = largeFile ? 64 * 1024 * 1024 : EventCodec.serialize(commit(1)).length;
+        try (RandomAccessFile file = new RandomAccessFile(log.toFile(), "rw")) {
+            if (largeFile) {
+                // Exercise the unbuffered scanner using a sparse file.
+                file.writeInt(limit + 1);
+                file.seek(Integer.BYTES + (long) limit + 1);
+            } else {
+                byte[] payload = EventCodec.serialize(row("tx-1", 1L));
+                file.writeInt(payload.length);
+                file.write(payload);
+            }
+            byte[] next = EventCodec.serialize(commit(2));
+            file.writeInt(next.length);
+            file.write(next);
+        }
+        long originalSize = Files.size(log);
+        try (var transport = new SpoolingEventTransport(dir, 100_000_000, limit)) {
+            assertThatThrownBy(() -> transport.subscribe("legacy"))
+                    .isInstanceOf(IllegalStateException.class)
+                    .hasMessageContaining("re-baseline required");
+            assertThat(Files.size(log)).isEqualTo(originalSize);
+            assertThat(transport.needsRebaseline()).isTrue();
+        }
+        try (var retry = new SpoolingEventTransport(dir, 100_000_000, limit)) {
+            var sub = retry.subscribe("legacy");
+            assertThat(retry.needsRebaseline()).isTrue();
+            retry.publish(commit(3));
+            assertThat(sub.poll(Duration.ZERO)).isEqualTo(commit(3));
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void lateAckFromClosedSubscriptionCannotOverwriteTheNextWorkersOffset(boolean wasAtEnd,
+                                                                         @TempDir Path dir)
+            throws Exception {
+        // Stop while the first worker is still applying its polled transaction. Deliver
+        // its delayed callback explicitly after takeover, without waiting on a thread.
+        EventTransport.Subscription old;
+        ChangeEvent held;
+        try (var transport = new SpoolingEventTransport(dir, 1_000_000, mapper)) {
+            old = transport.subscribe("shared");
+            transport.publish(commit(1));
+            if (!wasAtEnd) {
+                transport.publish(commit(2));
+            }
+            held = old.poll(Duration.ZERO);
+        }
+        try (var replacement = new SpoolingEventTransport(dir, 1_000_000, mapper)) {
+            var sub = replacement.subscribe("shared");
+            sub.ack(sub.poll(Duration.ZERO));
+            if (!wasAtEnd) {
+                sub.ack(sub.poll(Duration.ZERO));
+            }
+            if (wasAtEnd) {
+                replacement.publish(commit(3));
+            }
+            replacement.publish(commit(4));
+            if (wasAtEnd) {
+                sub.ack(sub.poll(Duration.ZERO));
+            }
+            old.ack(held);
+            assertThat(SpoolingEventTransport.usage(dir, "shared").pendingBytes())
+                    .isEqualTo(frameSize());
+        }
+        try (var reopened = new SpoolingEventTransport(dir, 1_000_000, mapper)) {
+            var sub = reopened.subscribe("shared");
+            assertThat(sub.poll(Duration.ZERO)).isEqualTo(commit(4));
+            assertThat(sub.poll(Duration.ZERO)).isNull();
         }
     }
 
@@ -264,18 +369,19 @@ class SpoolingEventTransportTest {
         reopened.close();
     }
 
-    @Test
-    void aCrashMidRecordDoesNotBrickTheTarget(@TempDir Path dir) throws Exception {
+    @ParameterizedTest
+    @ValueSource(ints = {64, 64 * 1024 * 1024 + 1})
+    void aCrashMidRecordDoesNotBrickTheTarget(int declaredLength, @TempDir Path dir)
+            throws Exception {
         SpoolingEventTransport transport = new SpoolingEventTransport(dir, 1_000_000, mapper);
         EventTransport.Subscription sub = transport.subscribe("torn");
         transport.publish(row("tx-1", 1L));
         transport.close();
 
         // The writer died after the 4-byte length but before the payload.
-        try (java.io.RandomAccessFile tail = new java.io.RandomAccessFile(
-                dir.resolve("torn.log").toFile(), "rw")) {
+        try (RandomAccessFile tail = new RandomAccessFile(dir.resolve("torn.log").toFile(), "rw")) {
             tail.seek(tail.length());
-            tail.writeInt(64);
+            tail.writeInt(declaredLength);
         }
 
         SpoolingEventTransport reopened = new SpoolingEventTransport(dir, 1_000_000, mapper);

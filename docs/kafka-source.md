@@ -32,7 +32,7 @@ Jync 可以把一个 Kafka / RocketMQ 主题里的 Jync 变更事件重放进数
 
 ## RocketMQ 源
 
-源类型选 RocketMQ 时，源行填 NameServer、topic、消费组、Tag、初始位点。`DefaultMQPushConsumer` 按队列顺序消费，目标事务提交后才确认消息。遇到可重试错误会返回 `SUSPEND_CURRENT_QUEUE_A_MOMENT`，暂停当前队列并重试。连续失败 10 次后，消费者停止并等待调度器重新启动。RocketMQ 的消费组位点由 Broker 管理，更换目标后需在 RocketMQ 侧重置位点。
+源类型选 RocketMQ 时，源行填 NameServer、topic、消费组、Tag、初始位点。`DefaultMQPushConsumer` 按队列顺序消费，目标事务提交后才确认消息。遇到可重试错误会返回 `SUSPEND_CURRENT_QUEUE_A_MOMENT`，暂停当前队列并重试。同一批中可隔离的坏消息按各自的队列位点单独计数，逐条重试不计入消费者的连续失败次数。目标写入等无法逐条隔离的错误连续发生 10 次后，消费者停止并等待调度器重新启动。RocketMQ 的消费组位点由 Broker 管理，更换目标后需在 RocketMQ 侧重置位点。
 
 ## 项目设置
 

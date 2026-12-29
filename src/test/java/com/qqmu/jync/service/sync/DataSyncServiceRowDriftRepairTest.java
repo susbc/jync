@@ -1,6 +1,7 @@
 package com.qqmu.jync.service.sync;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import java.sql.Connection;
 import java.sql.DriverManager;
@@ -98,6 +99,64 @@ class DataSyncServiceRowDriftRepairTest {
         // the next cycle continues incrementally instead of re-reading the table.
         assertThat(progress.getLastSyncValue()).isEqualTo(
                 JdbcRowMapper.cursorToString(CURSOR));
+    }
+
+    @Test
+    void surplusInAnEqualCountRangeCannotHideAMissingKey() throws SQLException {
+        // The first range has three rows on each side, but key 0 masks missing key 3.
+        // A second gap makes the overall audit short and triggers the repair.
+        sourceRows(1, 2, 3, 4, 5, 6);
+        targetRows("target", 0, 1, 2, 4, 6);
+        SyncProgress progress = progress();
+        var audit = audit(progress);
+        assertThat(audit.getSourceRows() - audit.getTargetRows()).isOne();
+
+        var repair = service.repairMissingRows(source, target, table, BY_UPDATED, progress,
+                audit, ctx);
+
+        assertThat(repair.isHandled()).isTrue();
+        assertThat(repair.getRepairedRows()).isEqualTo(2);
+        assertThat(name(target, 3)).isEqualTo("src-3");
+        assertThat(name(target, 5)).isEqualTo("src-5");
+        assertThat(name(target, 0)).isEqualTo("target-0");
+        assertThat(name(target, 4)).isEqualTo("target-4");
+        assertThat(count(target)).isEqualTo(7);
+        assertThat(progress.getLastSyncValue()).isEqualTo(JdbcRowMapper.cursorToString(CURSOR));
+    }
+
+    @Test
+    void maskedGapsCountTowardsTheCeilingBeforeAnyRowIsWritten() throws SQLException {
+        sourceRows(1, 2, 3, 4, 5, 6);
+        targetRows("target", 0, 1, 2, 4, 6);
+        service = new DataSyncService(propertiesWithCeiling(1));
+        SyncProgress progress = progress();
+
+        var repair = service.repairMissingRows(source, target, table, BY_UPDATED, progress,
+                audit(progress), ctx);
+
+        assertThat(repair.isHandled()).isFalse();
+        assertThat(repair.getReason()).contains("ceiling of 1");
+        assertThat(count(target)).isEqualTo(5);
+        assertThat(name(target, 3)).isNull();
+        assertThat(name(target, 5)).isNull();
+    }
+
+    @Test
+    void stopBetweenPagesDoesNotWriteAPartialRepairOrRequestAReload() throws SQLException {
+        sourceRows(1, 2, 3, 4);
+        targetRows("target", 2, 4);
+        SyncProperties properties = new SyncProperties();
+        properties.setChunkSize(2);
+        service = new DataSyncService(properties);
+        NoWindowDialect dialect = new NoWindowDialect();
+        ctx = ctx.toBuilder().sourceDialect(dialect).stopRequested(() -> dialect.pages > 0).build();
+        SyncProgress progress = progress();
+        var audit = audit(progress);
+
+        assertThatThrownBy(() -> service.repairMissingRows(source, target, table, BY_UPDATED,
+                progress, audit, ctx)).isInstanceOf(StopRequestedException.class);
+        assertThat(count(target)).isEqualTo(2);
+        assertThat(progress.getLastSyncValue()).isEqualTo(JdbcRowMapper.cursorToString(CURSOR));
     }
 
     @Test

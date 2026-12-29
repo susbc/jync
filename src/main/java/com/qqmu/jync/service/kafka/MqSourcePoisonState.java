@@ -18,6 +18,7 @@ final class MqSourcePoisonState {
     // Lost assignments or purged records may never be redelivered. Evicting an old entry
     // only gives that record a fresh retry budget; it never acknowledges an unseen message.
     static final int MAX_TRACKED_FAILURES = 8192;
+    private long recordRetries;
     private final Map<String, Integer> attempts = new LinkedHashMap<>(16, 0.75f, true) {
         @Override
         protected boolean removeEldestEntry(Map.Entry<String, Integer> eldest) {
@@ -30,7 +31,19 @@ final class MqSourcePoisonState {
     }
 
     int incrementAttempts(String key) {
-        return attempts.merge(key, 1, Integer::sum);
+        int count = attempts.merge(key, 1, Integer::sum);
+        if (count < MqSourceBatch.POISON_SKIP_AFTER) {
+            recordRetries++;
+        }
+        return count;
+    }
+
+    /**
+     * Counts only failures that abort a delivery for a bounded, per-record retry.
+     * Quarantining a row continues the batch, so a subsequent outage must still count.
+     */
+    long recordRetries() {
+        return recordRetries;
     }
 
     /** A different partition or queue can succeed while another is still retrying. */

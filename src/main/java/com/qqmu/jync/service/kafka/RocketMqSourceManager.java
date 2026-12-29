@@ -139,6 +139,7 @@ public class RocketMqSourceManager {
                 if (!processor.beginDelivery()) {
                     return ConsumeOrderlyStatus.SUSPEND_CURRENT_QUEUE_A_MOMENT;
                 }
+                long retriesBefore = processor.poison.recordRetries();
                 try {
                     processor.process(messages);
                     if (!processor.renewLease()) {
@@ -173,7 +174,7 @@ public class RocketMqSourceManager {
                         result.addError(e.messageKey() + ": " + processor.lastError);
                         taskStore.recordBatchOutcome(projectId, result);
                     }
-                    processor.stopAfterRepeatedFailures(projectId);
+                    processor.stopAfterRepeatedFailures(projectId, retriesBefore);
                     return ConsumeOrderlyStatus.SUSPEND_CURRENT_QUEUE_A_MOMENT;
                 } catch (Exception e) {
                     context.setSuspendCurrentQueueTimeMillis(suspendDelayMs(messages));
@@ -186,7 +187,7 @@ public class RocketMqSourceManager {
                                 + processor.lastError);
                         taskStore.recordBatchOutcome(projectId, result);
                     }
-                    processor.stopAfterRepeatedFailures(projectId);
+                    processor.stopAfterRepeatedFailures(projectId, retriesBefore);
                     return ConsumeOrderlyStatus.SUSPEND_CURRENT_QUEUE_A_MOMENT;
                 } finally {
                     processor.endDelivery();
@@ -547,7 +548,13 @@ public class RocketMqSourceManager {
          * forever. The project stays enabled; ScheduleReconciler restarts it shortly while the
          * task's ERROR status keeps the failure visible.
          */
-        private void stopAfterRepeatedFailures(long projectId) {
+        private void stopAfterRepeatedFailures(long projectId, long retriesBefore) {
+            // A batch can contain more than ten retryable deliveries across different
+            // poison records. Restarting mid-isolation would lose all their budgets.
+            if (poison.recordRetries() != retriesBefore) {
+                resetFailures();
+                return;
+            }
             boolean stop;
             synchronized (leaseMonitor) {
                 consecutiveFailures++;

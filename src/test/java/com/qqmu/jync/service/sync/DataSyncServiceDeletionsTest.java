@@ -457,6 +457,73 @@ class DataSyncServiceDeletionsTest {
 
     @ParameterizedTest
     @ValueSource(longs = {1, 25_000})
+    void aTimestampTruncatedToADateIsNotADeletion(long estimate) throws SQLException {
+        exec(source, "CREATE TABLE EVENTS (TS TIMESTAMP(0) PRIMARY KEY)");
+        exec(target, "CREATE TABLE EVENTS (TS DATE PRIMARY KEY)");
+        for (Connection conn : List.of(source, target)) {
+            exec(conn, "INSERT INTO EVENTS VALUES (TIMESTAMP '2026-01-01 12:34:56')");
+        }
+
+        int deleted = service(chunkedProperties()).syncDeletions(source, target,
+                table("EVENTS", "TS", estimate), ctx);
+
+        assertThat(deleted).isZero();
+        assertThat(has("EVENTS", "TS = DATE '2026-01-01'")).isTrue();
+    }
+
+    @ParameterizedTest
+    @ValueSource(longs = {1, 25_000})
+    void aTimeOnlyKeyCannotBeBoundBackToATimestamp(long estimate) throws SQLException {
+        exec(source, "CREATE TABLE EVENTS (TS TIMESTAMP(0) PRIMARY KEY)");
+        exec(target, "CREATE TABLE EVENTS (TS TIME(0) PRIMARY KEY)");
+        for (Connection conn : List.of(source, target)) {
+            exec(conn, "INSERT INTO EVENTS VALUES (TIMESTAMP '2026-01-01 12:34:56')");
+        }
+
+        int deleted = service(chunkedProperties()).syncDeletions(source, target,
+                table("EVENTS", "TS", estimate), ctx);
+
+        assertThat(deleted).isZero();
+        assertThat(has("EVENTS", "TS = TIME '12:34:56'")).isTrue();
+    }
+
+    @ParameterizedTest
+    @ValueSource(longs = {1, 25_000})
+    void aDateWidenedToATimestampStillPropagatesDeletes(long estimate) throws SQLException {
+        exec(source, "CREATE TABLE EVENTS (TS DATE PRIMARY KEY)");
+        exec(target, "CREATE TABLE EVENTS (TS TIMESTAMP(0) PRIMARY KEY)");
+        exec(source, "INSERT INTO EVENTS VALUES (DATE '2026-01-01')");
+        exec(target, "INSERT INTO EVENTS VALUES (DATE '2026-01-01'), (DATE '2026-01-02')");
+
+        int deleted = service(chunkedProperties()).syncDeletions(source, target,
+                table("EVENTS", "TS", estimate), ctx);
+
+        assertThat(deleted).isOne();
+        assertThat(has("EVENTS", "TS = TIMESTAMP '2026-01-01 00:00:00'")).isTrue();
+    }
+
+    @Test
+    void anOracleDateReportedAsTimestampKeepsItsTimeOfDay() throws SQLException {
+        exec(source, "CREATE TABLE EVENTS (TS TIMESTAMP(0) PRIMARY KEY)");
+        exec(source, "INSERT INTO EVENTS VALUES (TIMESTAMP '2026-01-01 12:34:56')");
+        try (Connection oracle = DriverManager.getConnection("jdbc:h2:mem:;MODE=Oracle", "sa", "")) {
+            exec(oracle, "CREATE TABLE EVENTS (TS DATE PRIMARY KEY)");
+            exec(oracle, "INSERT INTO EVENTS VALUES (TIMESTAMP '2026-01-01 12:34:56'),"
+                    + " (TIMESTAMP '2026-01-01 12:34:57')");
+            int deleted = service.syncDeletions(source, oracle, table("EVENTS", "TS", 2),
+                    ctx.toBuilder().targetType(DatabaseType.ORACLE).build());
+
+            assertThat(deleted).isOne();
+            try (Statement st = oracle.createStatement();
+                 ResultSet rs = st.executeQuery("SELECT TS FROM EVENTS")) {
+                assertThat(rs.next()).isTrue();
+                assertThat(rs.getTimestamp(1)).isEqualTo(Timestamp.valueOf("2026-01-01 12:34:56"));
+            }
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(longs = {1, 25_000})
     void aRoundedTimestampKeyIsNeverDeletedAsMissing(long estimate) throws SQLException {
         exec(source, "CREATE TABLE EVENTS (TS TIMESTAMP(6) PRIMARY KEY)");
         exec(target, "CREATE TABLE EVENTS (TS TIMESTAMP(3) PRIMARY KEY)");

@@ -3478,10 +3478,10 @@ public class DataSyncService {
      * are compared against the target's inside the very range the audit counted, and only the
      * differing rows are copied.
      *
-     * <p>The walk is deliberately cheap: the audited range is first split on sampled key
-     * boundaries and only the ranges whose counts disagree are walked page by page, so a
-     * mostly-clean table transfers almost no keys. Where the ranges cannot be sampled (no
-     * window functions) the whole range is walked once, which is still index-only.
+     * <p>Once a deficit triggers repair, check all key pages below the watermark. A
+     * target-only row can hide a missing source row even in a range with equal counts.
+     * Finish identifying the actual gaps before writing any rows so the repair ceiling
+     * applies to the number of missing keys, including those hidden by surplus rows.
      *
      * <p>The cursor is untouched. Declining — no primary key, no readable cursor column, a
      * gap above {@code sync.row-count-repair-max-rows}, or a walk that finds nothing — is not
@@ -3527,7 +3527,6 @@ public class DataSyncService {
             return RowDriftRepair.unhandled("the stored cursor cannot be parsed");
         }
         SqlDialect sourceDialect = ctx.getSourceDialect();
-        SqlDialect targetDialect = ctx.getTargetDialect();
         Object bound = auditedBound(targetConn, ctx, table, strategy, cursor);
         int chunkSize = properties.getChunkSize();
         int pageSize = chunkSize > 0 ? Math.min(chunkSize, MAX_REPAIR_PAGE_KEYS)
@@ -3540,32 +3539,12 @@ public class DataSyncService {
                 targetColumn(targetConn, ctx, targetTableName, strategy.getColumn()));
         List<String> pkTypeNames = pkTypeNames(table, pkColumns);
         List<List<Object>> missingKeys = new ArrayList<>();
-        for (KeyRange range : repairCandidateRanges(sourceConn, table, strategy, bound, ctx,
-                audit.getSourceRows(), pageSize)) {
-            if (Thread.currentThread().isInterrupted()) {
-                return RowDriftRepair.unhandled("stop requested mid-walk");
-            }
-            long sourceRows = countKeyRange(sourceConn, sourceDialect, ctx.getSourceSchema(),
-                    table.getName(), pkColumns, pkTypeNames, range, strategy, bound);
-            if (sourceRows == 0) {
-                continue;
-            }
-            long targetRows = countKeyRange(targetConn, targetDialect, ctx.getTargetSchema(),
-                    targetTableName, targetPkColumns, pkTypeNames, range, targetStrategy, bound);
-            if (sourceRows <= targetRows) {
-                // Surplus rows on the target are expected (deletes not synced); only a range
-                // that is short can hold a missing key.
-                continue;
-            }
-            collectMissingKeys(sourceConn, targetConn, sourceDialect, targetDialect,
-                    ctx.getSourceSchema(), table.getName(), ctx.getTargetSchema(),
-                    targetTableName, pkColumns, targetPkColumns, pkTypeNames,
-                    strategy, targetStrategy, bound, range, pageSize, ceiling, missingKeys,
-                    ctx.effectiveSourceType(), ctx.effectiveTargetType());
-            if (missingKeys.size() > ceiling) {
-                return RowDriftRepair.unhandled(missingKeys.size() + " missing row(s) found"
-                        + " is above the targeted-repair ceiling of " + ceiling);
-            }
+        collectMissingKeys(sourceConn, targetConn, ctx, table.getName(), targetTableName,
+                pkColumns, targetPkColumns, pkTypeNames, strategy, targetStrategy, bound,
+                pageSize, ceiling, missingKeys);
+        if (missingKeys.size() > ceiling) {
+            return RowDriftRepair.unhandled(missingKeys.size() + " missing row(s) found"
+                    + " is above the targeted-repair ceiling of " + ceiling);
         }
         if (missingKeys.isEmpty()) {
             return RowDriftRepair.unhandled("the key walk found no missing row"
@@ -3577,6 +3556,7 @@ public class DataSyncService {
         // 1000 expressions, and 200 keys is a comfortable size everywhere.
         int keyBatch = 200;
         for (int from = 0; from < missingKeys.size(); from += keyBatch) {
+            checkRepairActive(ctx);
             List<List<Object>> slice = missingKeys.subList(from,
                     Math.min(from + keyBatch, missingKeys.size()));
             List<Object> params = new ArrayList<>();
@@ -3595,74 +3575,39 @@ public class DataSyncService {
         return RowDriftRepair.repaired(repaired);
     }
 
-    /**
-     * The key ranges worth counting: the audited span split on sampled boundaries, or the
-     * single whole span when the source cannot sample (no window functions).
-     */
-    private List<KeyRange> repairCandidateRanges(Connection sourceConn, TableMeta table,
-                                                 CursorStrategy strategy, Object bound,
-                                                 SyncContext ctx, long sourceRows, int pageSize)
-            throws SQLException {
-        // Enough ranges that a walk of one costs about a page, but capped so a huge table
-        // does not spend its savings on sampling and counting. Two is the minimum: one range
-        // is the unsampled walk.
-        long wanted = (sourceRows + pageSize - 1) / pageSize;
-        int buckets = (int) Math.max(2, Math.min(16, wanted));
-        List<List<Object>> boundaries = sampleKeyBoundaries(sourceConn, table, strategy, bound,
-                ctx, buckets);
-        if (boundaries != null) {
-            List<KeyRange> ranges = sampledRanges(boundaries);
-            if (!ranges.isEmpty()) {
-                return ranges;
-            }
+    private static void checkRepairActive(SyncContext ctx) {
+        if (Thread.currentThread().isInterrupted()) {
+            throw new StopRequestedException("Row repair interrupted");
         }
-        return List.of(KeyRange.sampled(null, null));
-    }
-
-    /** {@code COUNT(*)} of one key range at or below the watermark, on either side. */
-    private long countKeyRange(Connection conn, SqlDialect dialect, String schema, String table,
-                               List<String> pkColumns, List<String> pkTypeNames, KeyRange range,
-                               CursorStrategy strategy, Object bound) throws SQLException {
-        List<Object> params = new ArrayList<>();
-        String sql = KeysetChunker.rangeCountSql(dialect, schema, table, pkColumns, range.lower,
-                range.upper, strategy, bound, params, pkTypeNames);
-        try (PreparedStatement ps = conn.prepareStatement(sql)) {
-            JdbcUtil.applyQueryTimeout(ps, properties.getQueryTimeoutSeconds());
-            for (int i = 0; i < params.size(); i++) {
-                JdbcRowMapper.bindParameter(ps, i + 1, params.get(i), dialect);
-            }
-            try (ResultSet rs = ps.executeQuery()) {
-                return rs.next() ? rs.getLong(1) : 0L;
-            }
-        }
+        ctx.requireLease();
     }
 
     /**
-     * Walks one key range page by page and records every source key the target lacks.
+     * Walks the audited range page by page and records each missing key up to ceiling + 1.
      *
      * <p>Only keys cross the wire — never row bodies. The target is read page by page over
      * the source page's key window until the window is exhausted (or every source key is
      * found), so target-only surplus keys cannot hide a source key on a later page.
      */
     private void collectMissingKeys(Connection sourceConn, Connection targetConn,
-                                    SqlDialect sourceDialect, SqlDialect targetDialect,
-                                    String sourceSchema, String sourceTable, String targetSchema,
-                                    String targetTable, List<String> pkColumns,
+                                    SyncContext ctx, String sourceTable, String targetTable,
+                                    List<String> pkColumns,
                                     List<String> targetPkColumns, List<String> pkTypeNames,
                                     CursorStrategy strategy, CursorStrategy targetStrategy,
-                                    Object bound, KeyRange range,
-                                    int pageSize, int ceiling, List<List<Object>> missingKeys,
-                                    DatabaseType sourceType, DatabaseType targetType)
+                                    Object bound, int pageSize, int ceiling,
+                                    List<List<Object>> missingKeys)
             throws SQLException {
-        // The lower edge moves page by page; the range's own upper edge always bounds it.
-        List<Object> lastPk = range.lower;
+        SqlDialect sourceDialect = ctx.getSourceDialect();
+        SqlDialect targetDialect = ctx.getTargetDialect();
+        List<Object> lastPk = null;
         while (true) {
+            checkRepairActive(ctx);
             List<Object> params = new ArrayList<>();
-            String sql = KeysetChunker.keyPageSql(sourceDialect, sourceSchema, sourceTable,
-                    pkColumns, lastPk, range.upper, strategy, bound, pageSize, params,
+            String sql = KeysetChunker.keyPageSql(sourceDialect, ctx.getSourceSchema(), sourceTable,
+                    pkColumns, lastPk, null, strategy, bound, pageSize, params,
                     pkTypeNames);
             List<List<Object>> sourceKeys = readKeys(sourceConn, sourceDialect, sql, params,
-                    pkColumns.size(), sourceType);
+                    pkColumns.size(), ctx.effectiveSourceType());
             if (sourceKeys.isEmpty()) {
                 return;
             }
@@ -3680,11 +3625,11 @@ public class DataSyncService {
             List<Object> targetLastPk = lastPk;
             while (true) {
                 List<Object> targetParams = new ArrayList<>();
-                String targetSql = KeysetChunker.keyPageSql(targetDialect, targetSchema,
+                String targetSql = KeysetChunker.keyPageSql(targetDialect, ctx.getTargetSchema(),
                         targetTable, targetPkColumns, targetLastPk, pageEnd, targetStrategy,
                         bound, pageSize, targetParams, pkTypeNames);
                 List<List<Object>> targetKeys = readKeys(targetConn, targetDialect, targetSql,
-                        targetParams, pkColumns.size(), targetType);
+                        targetParams, pkColumns.size(), ctx.effectiveTargetType());
                 if (targetKeys.isEmpty()) {
                     break;
                 }
@@ -3694,6 +3639,7 @@ public class DataSyncService {
                 if (unmatched.isEmpty() || targetKeys.size() < pageSize) {
                     break;
                 }
+                checkRepairActive(ctx);
                 targetLastPk = targetKeys.get(targetKeys.size() - 1);
             }
             if (!unmatched.isEmpty()) {
@@ -14535,8 +14481,9 @@ public class DataSyncService {
                 }
                 KeyPage<Set<String>> sourcePage = sourceKeysOf(sourceConn, sourceRef,
                         sourceColumns, pk, sourceDialect, ctx.effectiveSourceType(), chunk,
-                        table);
-                if (!canCompareDeletionKeys(table, sourcePage.columns(), targetPage.columns())) {
+                        table, lastKey == null ? targetPage.columns() : null);
+                if (sourcePage == null
+                        || !canCompareDeletionKeys(table, sourcePage.columns(), targetPage.columns())) {
                     break;
                 }
                 for (Object[] row : chunk) {
@@ -14654,7 +14601,8 @@ public class DataSyncService {
     }
 
     /**
-     * The rendered keys of this page that still exist in the source.
+     * The rendered keys of this page that still exist in the source, or null if the
+     * first page's key types rule out a safe comparison before the lookup runs.
      *
      * <p>Equality, not a key range: a range would depend on the source and the target
      * agreeing on a sort order — different collations, different CHAR padding, different
@@ -14664,7 +14612,8 @@ public class DataSyncService {
     private KeyPage<Set<String>> sourceKeysOf(Connection conn, String sourceRef,
                                                String sourceColumns, List<String> pk,
                                                SqlDialect dialect, DatabaseType sourceType,
-                                               List<Object[]> chunk, TableMeta sourceTable)
+                                               List<Object[]> chunk, TableMeta sourceTable,
+                                               KeyColumnTypes firstTargetColumns)
             throws SQLException {
         String predicate;
         if (pk.size() == 1) {
@@ -14698,6 +14647,21 @@ public class DataSyncService {
         }
         try (PreparedStatement ps = conn.prepareStatement(sql)) {
             JdbcUtil.applyQueryTimeout(ps, properties.getQueryTimeoutSeconds());
+            if (firstTargetColumns != null && firstTargetColumns.hasTemporalKey()) {
+                // Some conversions (e.g. TIME back to TIMESTAMP) fail in the lookup
+                // itself. When supported, check the projection before binding keys.
+                try {
+                    ResultSetMetaData projected = ps.getMetaData();
+                    if (projected != null && !canCompareDeletionKeys(sourceTable,
+                            keyColumnTypes(projected, pk.size()), firstTargetColumns)) {
+                        return null;
+                    }
+                } catch (SQLException | UnsupportedOperationException | AbstractMethodError e) {
+                    // The caller always checks the actual result metadata before deleting.
+                    log.debug("Source key metadata unavailable before lookup on {}",
+                            sourceTable.getName(), e);
+                }
+            }
             int index = 1;
             for (Object[] row : chunk) {
                 for (Object value : row) {
@@ -14798,25 +14762,42 @@ public class DataSyncService {
     }
 
     /** Result-set metadata snapshots reused across every row of a key scan. */
-    private record KeyColumnTypes(int[] types, String[] typeNames, Integer[] timeScales) {
+    private record KeyColumnTypes(int[] types, String[] typeNames, int[] comparisonTypes,
+                                  Integer[] timeScales) {
+        boolean hasTemporalKey() {
+            for (Integer scale : timeScales) {
+                if (scale != null) {
+                    return true;
+                }
+            }
+            return false;
+        }
     }
 
     private static KeyColumnTypes keyColumnTypes(ResultSet rs, int count) throws SQLException {
-        ResultSetMetaData meta = rs.getMetaData();
+        return keyColumnTypes(rs.getMetaData(), count);
+    }
+
+    private static KeyColumnTypes keyColumnTypes(ResultSetMetaData meta, int count)
+            throws SQLException {
         int[] types = new int[count];
         String[] names = new String[count];
+        int[] comparisonTypes = new int[count];
         Integer[] timeScales = new Integer[count];
         for (int i = 0; i < count; i++) {
             types[i] = meta.getColumnType(i + 1);
             names[i] = meta.getColumnTypeName(i + 1);
-            timeScales[i] = switch (types[i]) {
+            // Keep the raw driver codes for getters. For comparison, e.g. PostgreSQL's
+            // TIMESTAMPTZ and SQL Server's DATETIMEOFFSET both carry an instant.
+            comparisonTypes[i] = VendorTypeMap.bindType(null, types[i], names[i]);
+            timeScales[i] = switch (comparisonTypes[i]) {
                 case Types.TIMESTAMP, Types.TIMESTAMP_WITH_TIMEZONE, Types.TIME,
                         Types.TIME_WITH_TIMEZONE -> fractionalSeconds(meta, i + 1);
                 case Types.DATE -> 0;
                 default -> null;
             };
         }
-        return new KeyColumnTypes(types, names, timeScales);
+        return new KeyColumnTypes(types, names, comparisonTypes, timeScales);
     }
 
     private static int fractionalSeconds(ResultSetMetaData meta, int index) {
@@ -14838,11 +14819,11 @@ public class DataSyncService {
         for (int i = 0; i < source.types().length; i++) {
             Integer sourceScale = source.timeScales()[i];
             Integer targetScale = target.timeScales()[i];
+            int from = source.comparisonTypes()[i];
+            int to = target.comparisonTypes()[i];
             if (sourceScale == null || targetScale == null) {
                 // A text column has no declared fractional precision. Its value may be
                 // rounded on conversion even when the timestamp column has a known scale.
-                int from = source.types()[i];
-                int to = target.types()[i];
                 if (timestampAndText(from, to) || timestampAndText(to, from)) {
                     log.warn("Skipping deletion sync for {}: key {} mixes timestamp and text"
                                     + " columns with unverifiable precision",
@@ -14850,6 +14831,16 @@ public class DataSyncService {
                     return false;
                 }
                 continue;
+            }
+            // Scale alone misses TIMESTAMP(0) -> DATE, where the time of day vanishes.
+            // A calendar date can widen to a midnight timestamp. Oracle DATE normally
+            // reports JDBC TIMESTAMP, so its time-of-day comparisons still work.
+            if (from != to && !(from == Types.DATE && to == Types.TIMESTAMP)) {
+                log.warn("Skipping deletion sync for {}: key {} changes temporal type"
+                                + " ({} to {}) and may lose date, time or zone information",
+                        table.getName(), table.getPrimaryKeys().get(i),
+                        source.typeNames()[i], target.typeNames()[i]);
+                return false;
             }
             if (sourceScale < 0 || targetScale < 0 || sourceScale > targetScale) {
                 log.warn("Skipping deletion sync for {}: key {} may lose fractional seconds"

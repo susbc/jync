@@ -31,17 +31,29 @@ import tools.jackson.databind.ObjectMapper;
 @Slf4j
 public final class SpoolingEventTransport implements BatchEventTransport {
 
+    private static final int MAX_RECORD_BYTES = 64 * 1024 * 1024;
+
     private final Path directory;
     private final long maxBytesPerTarget;
-    private final ObjectMapper mapper;
+    private final int maxRecordBytes;
     private final List<SpoolSubscription> subscriptions = new CopyOnWriteArrayList<>();
     private volatile boolean closed;
 
     public SpoolingEventTransport(Path directory, long maxBytesPerTarget, ObjectMapper mapper)
             throws IOException {
+        // Keep the public signature for callers. EventCodec owns the wire format.
+        this(directory, maxBytesPerTarget, MAX_RECORD_BYTES);
+    }
+
+    /** A smaller per-record limit lets tests exercise the boundary without large arrays. */
+    SpoolingEventTransport(Path directory, long maxBytesPerTarget, int maxRecordBytes)
+            throws IOException {
+        if (maxRecordBytes <= 0 || maxRecordBytes > MAX_RECORD_BYTES) {
+            throw new IllegalArgumentException("invalid fan-out spool record limit");
+        }
         this.directory = directory;
         this.maxBytesPerTarget = maxBytesPerTarget;
-        this.mapper = mapper;
+        this.maxRecordBytes = maxRecordBytes;
         Files.createDirectories(directory);
     }
 
@@ -121,12 +133,21 @@ public final class SpoolingEventTransport implements BatchEventTransport {
         }
     }
 
+    private byte[] serializeRecord(ChangeEvent event) {
+        byte[] bytes = EventCodec.serialize(event);
+        if (bytes.length > maxRecordBytes) {
+            throw new IllegalStateException("serialized fan-out event is " + bytes.length
+                    + " bytes, exceeding the spool record limit of " + maxRecordBytes + " bytes");
+        }
+        return bytes;
+    }
+
     @Override
     public void publish(ChangeEvent event) {
         if (closed) {
             throw new IllegalStateException("transport is closed");
         }
-        byte[] bytes = EventCodec.serialize(event);
+        byte[] bytes = serializeRecord(event);
         byte[] frame = new byte[4 + bytes.length];
         frame[0] = (byte) (bytes.length >>> 24);
         frame[1] = (byte) (bytes.length >>> 16);
@@ -145,9 +166,10 @@ public final class SpoolingEventTransport implements BatchEventTransport {
         if (closed) {
             throw new IllegalStateException("transport is closed");
         }
+        // Validate every record before publishing even the first write chunk.
         List<byte[]> frames = new ArrayList<>(events.size());
         for (ChangeEvent event : events) {
-            frames.add(EventCodec.serialize(event));
+            frames.add(serializeRecord(event));
         }
         // Bound one in-memory frame array: huge transactions are split into write chunks,
         // while callers still get lock/syscall amortization over hundreds of rows.
@@ -360,9 +382,10 @@ public final class SpoolingEventTransport implements BatchEventTransport {
                 while (at + 4 <= data.length) {
                     int size = ((data[at] & 0xFF) << 24) | ((data[at + 1] & 0xFF) << 16)
                             | ((data[at + 2] & 0xFF) << 8) | (data[at + 3] & 0xFF);
-                    if (size <= 0 || size > 64 * 1024 * 1024 || at + 4L + size > data.length) {
+                    if (size <= 0 || at + 4L + size > data.length) {
                         break;
                     }
+                    checkCompleteRecord(size);
                     at += 4 + size;
                 }
                 pos += at;
@@ -370,13 +393,11 @@ public final class SpoolingEventTransport implements BatchEventTransport {
                 while (pos + 4L <= length) {
                     spool.seek(pos);
                     int size = spool.readInt();
-                    if (size <= 0 || size > 64 * 1024 * 1024) {
-                        break;
-                    }
                     long end = pos + 4L + size;
-                    if (end > length) {
+                    if (size <= 0 || end > length) {
                         break;
                     }
+                    checkCompleteRecord(size);
                     pos = end;
                 }
             }
@@ -384,6 +405,19 @@ public final class SpoolingEventTransport implements BatchEventTransport {
                 log.warn("Truncating {} byte(s) of an incomplete fan-out record at the tail"
                         + " of {}", length - pos, logPath);
                 spool.setLength(pos);
+            }
+        }
+
+        // Older writers could persist a complete record too large for poll(). Cutting it
+        // as a torn tail would also discard every subsequent transaction without a marker.
+        private void checkCompleteRecord(int length) {
+            if (length > maxRecordBytes) {
+                IllegalStateException failure = new IllegalStateException(
+                        "fan-out spool for target '" + group + "' contains a complete "
+                                + length + "-byte record exceeding the " + maxRecordBytes
+                                + "-byte limit; re-baseline required");
+                markFailed(failure);
+                throw failure;
             }
         }
 
@@ -523,7 +557,7 @@ public final class SpoolingEventTransport implements BatchEventTransport {
                     waitForData(timeout);
                     return null;
                 }
-                if (length <= 0 || length > 64 * 1024 * 1024) {
+                if (length <= 0 || length > maxRecordBytes) {
                     throw new IOException("invalid fan-out record length " + length);
                 }
                 byte[] bytes = new byte[length];
@@ -591,7 +625,9 @@ public final class SpoolingEventTransport implements BatchEventTransport {
 
         @Override
         public synchronized void ack(ChangeEvent event) {
-            if (event == null) {
+            // A blocked worker can outlive close()'s join timeout. A replacement may
+            // already have drained the old log and reused this group's offset path.
+            if (closed || event == null) {
                 return;
             }
             try {
