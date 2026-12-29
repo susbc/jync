@@ -128,7 +128,11 @@ bash scripts/verify-before-image.sh
 JYNC_RUN_BENCH=1 bash scripts/pre-release-check.sh
 ```
 
-`run-verification-matrix.sh` 还会在对应环境变量齐全时运行并行/ETL 故障注入与长稳套件、GaussDB COPY/CDC 套件与 `PgBinaryCopyExtendedMatrixIT`；缺少变量时打印 `SKIP` 并列出缺失变量。GitHub Actions 工作流 `.github/workflows/ci.yml` 在 push/PR 时运行单元套件，Actions 页面手动触发并勾选 `run_container_matrix` 时运行固定容器验证矩阵；性能基准对比仍由本地/发布机通过 `JYNC_RUN_BENCH=1` 的发布检查运行，避免不同硬件直接对比基线。
+`run-verification-matrix.sh` 还会在对应环境变量齐全时运行并行/ETL 故障注入与长稳套件、GaussDB COPY/CDC 套件与 `PgBinaryCopyExtendedMatrixIT`。缺少变量时打印 `SKIP` 并列出缺失变量。
+
+向 `main` 或 `dev` 推送代码或提交 PR 时，[`ci.yml`](../.github/workflows/ci.yml) 会运行前端脚本测试和 Maven 单元套件。在 Actions 页面手动运行 CI 并勾选 `run_container_matrix` 才会执行固定容器验证矩阵。性能基准对比仍由本地或发布机设置 `JYNC_RUN_BENCH=1` 后运行发布检查，避免跨硬件比较基线。
+
+**首次使用 fork 时**，请先检查 `.github/workflows/` 中的工作流，再打开自己仓库的 **Actions** 页面，按提示启用工作流。推送后核对运行记录的提交 SHA 和触发事件 `push`。手动运行的事件为 `workflow_dispatch`，无法据此确认自动触发已生效。
 
 > 说明：表中「最后验证」只记录该行实际跑过的版本/日期；标为「v1.11.0 及以前持续回归」「v1.11.0 及以前」的行属于历史容器回归记录，本版（v2.8.x）未重新跑历史真库容器，相关能力以当前单元测试与容器套件代码为准；有新真库结果时再更新该行。
 
