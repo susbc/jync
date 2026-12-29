@@ -14,6 +14,7 @@ import java.util.Set;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.test.annotation.DirtiesContext;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
 import org.springframework.test.context.TestPropertySource;
@@ -96,6 +97,9 @@ class HotTuningParallelIncrementalIT {
     @Autowired private SystemSettingRepository settingsRepo;
     @Autowired private SystemSettingService settings;
 
+    // Shutdown callbacks still use the MySQL metadata store. Close Spring after the
+    // test method, while the class-scoped containers are both still running.
+    @DirtiesContext(methodMode = DirtiesContext.MethodMode.AFTER_METHOD)
     @Test
     void runtimeTuningTakesEffectWithoutRestartOnRealDatabases() throws Exception {
         // Build a clean URL: Testcontainers' getJdbcUrl appends loggerLevel=OFF, which the
