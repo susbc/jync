@@ -10,6 +10,7 @@ import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.timeout;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
@@ -481,11 +482,17 @@ class EtlBatchRunTest {
         CountDownLatch member2Started = new CountDownLatch(1);
         CountDownLatch releaseMember2 = new CountDownLatch(1);
         CountDownLatch member3Started = new CountDownLatch(1);
-        when(taskService.executeWithin(eq(1L), any(), any(), any()))
-                .thenThrow(new IllegalStateException("boom"));
+        when(taskService.executeWithin(eq(1L), any(), any(), any())).thenAnswer(inv -> {
+            // Submission order does not guarantee gate admission order. Make sure
+            // member 2 holds the other slot before member 1 triggers the reduction.
+            if (!member2Started.await(5, TimeUnit.SECONDS)) {
+                throw new IllegalStateException("member 2 did not start");
+            }
+            throw new IllegalStateException("boom");
+        });
         when(taskService.executeWithin(eq(2L), any(), any(), any())).thenAnswer(inv -> {
             member2Started.countDown();
-            releaseMember2.await(5, TimeUnit.SECONDS);
+            releaseMember2.await();
             return EtlRunResult.success(1, 1);
         });
         when(taskService.executeWithin(eq(3L), any(), any(), any())).thenAnswer(inv -> {
@@ -495,8 +502,8 @@ class EtlBatchRunTest {
         Thread runner = new Thread(() -> service.execute(5L));
         runner.start();
         try {
-            assertThat(member2Started.await(5, TimeUnit.SECONDS)).isTrue();
-            // Member 1 failed and halved the gate to 1; member 3 must wait behind member 2.
+            verify(taskService, timeout(5_000)).recordFailure(eq(1L), eq("boom"), any(), any());
+            // Member 3 must wait behind member 2 even after the first worker is free.
             assertThat(member3Started.await(300, TimeUnit.MILLISECONDS)).isFalse();
         } finally {
             releaseMember2.countDown();
@@ -504,7 +511,6 @@ class EtlBatchRunTest {
         }
         assertThat(runner.isAlive()).isFalse();
         assertThat(member3Started.await(2, TimeUnit.SECONDS)).isTrue();
-        verify(taskService).recordFailure(eq(1L), eq("boom"), any(), any());
     }
 
     @Test
