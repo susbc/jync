@@ -226,7 +226,7 @@ public final class JdbcRowMapper {
         return row;
     }
 
-    private static boolean isTextType(int type) {
+    static boolean isTextType(int type) {
         switch (type) {
             case Types.CHAR:
             case Types.VARCHAR:

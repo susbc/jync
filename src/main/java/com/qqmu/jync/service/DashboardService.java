@@ -8,9 +8,12 @@ import java.time.format.DateTimeFormatter;
 import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -21,6 +24,7 @@ import com.qqmu.jync.model.ObjectType;
 import com.qqmu.jync.model.Project;
 import com.qqmu.jync.model.SyncTask;
 import com.qqmu.jync.model.TaskStatus;
+import com.qqmu.jync.repository.ActivityTotals;
 import com.qqmu.jync.repository.ChangeLogRepository;
 import com.qqmu.jync.repository.DatabaseConfigRepository;
 import com.qqmu.jync.repository.EtlBatchRepository;
@@ -63,30 +67,46 @@ public class DashboardService {
      * {@code updatedAt}: the dashboard (live poll included) used to parse every project's
      * sync_config JSON on every tick.
      */
-    private record SelectionInfo(java.time.Instant updatedAt, int tables, boolean explicit) {
+    private record SelectionInfo(Instant updatedAt, int tables, boolean explicit) {
+        long selected(long tracked) {
+            // An empty legacy selection means all tracked tables. An explicit empty one means none.
+            return tables == 0 && !explicit ? tracked : tables;
+        }
     }
 
-    private final Map<Long, SelectionInfo> selectionCache = new java.util.concurrent.ConcurrentHashMap<>();
+    // Limit both the IN list and the number of large JSON values materialized at once.
+    private static final int CONFIG_BATCH_SIZE = 200;
+    private final Map<Long, SelectionInfo> selectionCache = new ConcurrentHashMap<>();
 
-    private SelectionInfo selectionInfo(Project project) {
-        java.time.Instant updatedAt = project.getUpdatedAt();
-        Long id = project.getId();
-        if (id != null && updatedAt != null) {
+    private long selectedTableCount(List<ProjectRepository.ProjectView> views,
+                                    Map<Long, Long> tracked) {
+        Set<Long> liveIds = new HashSet<>();
+        List<Long> misses = new ArrayList<>();
+        long total = 0;
+        for (ProjectRepository.ProjectView view : views) {
+            Long id = view.getId();
+            liveIds.add(id);
             SelectionInfo cached = selectionCache.get(id);
-            if (cached != null && updatedAt.equals(cached.updatedAt())) {
-                return cached;
+            if (cached != null && cached.updatedAt().equals(view.getUpdatedAt())) {
+                total += cached.selected(tracked.getOrDefault(id, 0L));
+            } else {
+                misses.add(id);
             }
         }
-        // The project object here is a scalar projection, so the config JSON is fetched only
-        // on a cache miss (never on the steady-state poll).
-        com.qqmu.jync.dto.SyncConfig config = contextFactory.parseConfigJson(
-                id == null ? null : projectRepository.findSyncConfigById(id));
-        SelectionInfo info = new SelectionInfo(updatedAt, config.getTables().size(),
-                config.isObjectSelectionExplicit());
-        if (id != null && updatedAt != null) {
-            selectionCache.put(id, info);
+        selectionCache.keySet().retainAll(liveIds);
+        for (int start = 0; start < misses.size(); start += CONFIG_BATCH_SIZE) {
+            List<Long> ids = misses.subList(start, Math.min(start + CONFIG_BATCH_SIZE, misses.size()));
+            for (ProjectRepository.ConfigView row : projectRepository.findSyncConfigsByIdIn(ids)) {
+                SyncConfig config = contextFactory.parseConfigJson(row.getSyncConfig());
+                SelectionInfo info = new SelectionInfo(row.getUpdatedAt(), config.getTables().size(),
+                        config.isObjectSelectionExplicit());
+                if (info.updatedAt() != null) {
+                    selectionCache.put(row.getId(), info);
+                }
+                total += info.selected(tracked.getOrDefault(row.getId(), 0L));
+            }
         }
-        return info;
+        return total;
     }
 
     public DashboardService(ProjectRepository projectRepository,
@@ -140,28 +160,6 @@ public class DashboardService {
         // Scalars only: the live dashboard used to select every project's sync_config LOB
         // (tens of KB each) on every 10-second poll just to read id/name/description/enabled.
         List<ProjectRepository.ProjectView> views = projectRepository.findAllProjectViews();
-        if (views != null) {
-            java.util.Set<Long> liveIds = new java.util.HashSet<>();
-            for (ProjectRepository.ProjectView view : views) {
-                if (view != null && view.getId() != null) {
-                    liveIds.add(view.getId());
-                }
-            }
-            // Deleted projects never revisit selectionInfo(), so prune them here or the
-            // cache grows for the life of the process.
-            selectionCache.keySet().retainAll(liveIds);
-        }
-        List<Project> projects = new ArrayList<>(views == null ? 0 : views.size());
-        for (ProjectRepository.ProjectView view : views == null
-                ? java.util.List.<ProjectRepository.ProjectView>of() : views) {
-            Project project = new Project();
-            project.setId(view.getId());
-            project.setName(view.getName());
-            project.setDescription(view.getDescription());
-            project.setEnabled(view.getEnabled());
-            project.setUpdatedAt(view.getUpdatedAt());
-            projects.add(project);
-        }
 
         // Tracked-table counts for every project in ONE grouped query. Reused both for the
         // synced-tables total below and for the per-project overview rows, instead of issuing
@@ -171,20 +169,7 @@ public class DashboardService {
             trackedCountByProject.put((Long) row[0], (Long) row[1]);
         }
 
-        // Count selected tables across projects. A LEGACY empty selection means "all tables",
-        // which cannot be counted without connecting, so those fall back to the number of
-        // tables actually synced so far. An explicitly saved empty selection means none — it
-        // must count as zero, not inherit the progress rows of an earlier configuration.
-        long selectedTables = 0;
-        for (Project project : projects) {
-            SelectionInfo selection = selectionInfo(project);
-            if (selection.tables() > 0) {
-                selectedTables += selection.tables();
-            } else if (!selection.explicit()) {
-                selectedTables += trackedCountByProject.getOrDefault(project.getId(), 0L);
-            }
-        }
-        stats.setSyncedTableCount(selectedTables);
+        stats.setSyncedTableCount(selectedTableCount(views, trackedCountByProject));
 
         // The tile and the trend chart both say "the last 24 hours", so they must count the same
         // window: the chart's 24 hourly buckets, the last of which is the hour in progress.
@@ -192,10 +177,8 @@ public class DashboardService {
         // so the tile above it is their sum. Counting only the change log left an ETL-only
         // server showing "0 changes" under a chart whose ETL line was plainly not flat.
         Instant windowStart = seriesStart(now);
-        stats.setChangesToday(changeLogRepository.countByOccurredAtBetween(windowStart, now)
-                + etlRunRepository.countByOccurredAtBetween(windowStart, now));
-        stats.setRowsToday(changeLogRepository.sumAffectedRowsBetween(windowStart, now)
-                + etlRunRepository.sumAffectedRowsBetween(windowStart, now));
+        stats.addActivity(changeLogRepository.activityTotalsBetween(windowStart, now));
+        stats.addActivity(etlRunRepository.activityTotalsBetween(windowStart, now));
 
         stats.setErrorTaskCount(taskStore.countByStatus(TaskStatus.ERROR));
         if (includeRecentChanges) {
@@ -205,13 +188,9 @@ public class DashboardService {
         // Only the rows actually shown (the first five) need per-project data, so slice first
         // and batch-fetch their tasks and row totals — the old code built every project's row
         // then threw the rest away, one query per project each.
-        List<Project> overviewProjects = projects.size() > OVERVIEW_ROWS
-                ? new ArrayList<>(projects.subList(0, OVERVIEW_ROWS)) : projects;
-
-        List<Long> overviewIds = new ArrayList<>(overviewProjects.size());
-        for (Project project : overviewProjects) {
-            overviewIds.add(project.getId());
-        }
+        List<ProjectRepository.ProjectView> overview = views.subList(0,
+                Math.min(OVERVIEW_ROWS, views.size()));
+        List<Long> overviewIds = overview.stream().map(ProjectRepository.ProjectView::getId).toList();
         Map<Long, SyncTask> taskByProject = taskStore.findByProjectIds(overviewIds);
 
         Map<Long, Long> rowsByProject = new HashMap<>();
@@ -225,8 +204,14 @@ public class DashboardService {
             }
         }
 
-        List<ProjectSummary> summaries = new ArrayList<>(overviewProjects.size());
-        for (Project project : overviewProjects) {
+        List<ProjectSummary> summaries = new ArrayList<>(overview.size());
+        for (ProjectRepository.ProjectView view : overview) {
+            Project project = new Project();
+            project.setId(view.getId());
+            project.setName(view.getName());
+            project.setDescription(view.getDescription());
+            project.setEnabled(view.getEnabled());
+            project.setUpdatedAt(view.getUpdatedAt());
             ProjectSummary summary = new ProjectSummary();
             summary.setProject(project);
             summary.setTask(taskByProject.get(project.getId()));
@@ -361,6 +346,13 @@ public class DashboardService {
         private long errorTaskCount;
         private List<ChangeLog> recentChanges = new ArrayList<>();
         private List<ProjectSummary> projectSummaries = new ArrayList<>();
+
+        private void addActivity(ActivityTotals totals) {
+            if (totals != null) {
+                changesToday += totals.changes();
+                rowsToday += totals.rows();
+            }
+        }
     }
 
     /** One project's row in the dashboard overview. */

@@ -8,6 +8,7 @@ import java.sql.SQLException;
 import java.sql.Statement;
 import java.sql.Timestamp;
 import java.sql.Types;
+import java.util.List;
 
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -148,6 +149,65 @@ class DataSyncServiceRowDriftRepairTest {
         }
     }
 
+    private static final class NoWindowDialect extends GenericSqlDialect {
+        private int pages;
+
+        @Override
+        public boolean supportsWindowFunctions() {
+            return false;
+        }
+
+        @Override
+        public String getProjectedPaginationSql(String sql, List<String> columns,
+                                                 long offset, int limit) {
+            pages++;
+            return super.getProjectedPaginationSql(sql, columns, offset, limit);
+        }
+    }
+
+    @Test
+    void disablingFullLoadChunksDoesNotReduceRepairPagesToOneKey() throws SQLException {
+        for (Connection conn : List.of(source, target)) {
+            exec(conn, "INSERT INTO ITEMS SELECT X, TIMESTAMP '2026-01-01 00:00:01', 'a'"
+                    + " FROM SYSTEM_RANGE(1, 1000)");
+        }
+        exec(target, "DELETE FROM ITEMS WHERE ID = 501");
+        SyncProperties properties = new SyncProperties();
+        properties.setChunkSize(0);
+        service = new DataSyncService(properties);
+        NoWindowDialect dialect = new NoWindowDialect();
+        ctx = ctx.toBuilder().sourceDialect(dialect).targetDialect(dialect).build();
+        SyncProgress progress = progress();
+
+        var repair = service.repairMissingRows(source, target, table, BY_UPDATED, progress,
+                audit(progress), ctx);
+
+        assertThat(repair.getRepairedRows()).isOne();
+        assertThat(count(target)).isEqualTo(1000);
+        assertThat(dialect.pages).as("one source page and one target page").isEqualTo(2);
+    }
+
+    @Test
+    void surplusTargetRowsCannotMakeTheRepairWalkPastItsCeiling() throws SQLException {
+        // Row counts differ by just one, but the very first page lacks three keys.
+        sourceRows(1, 2, 3, 4, 5, 6, 7, 8, 9);
+        targetRows("target", 10, 11, 12, 13, 14, 15, 16, 17);
+        SyncProperties properties = propertiesWithCeiling(2);
+        properties.setChunkSize(3);
+        service = new DataSyncService(properties);
+        NoWindowDialect dialect = new NoWindowDialect();
+        ctx = ctx.toBuilder().sourceDialect(dialect).targetDialect(dialect).build();
+        SyncProgress progress = progress();
+
+        var repair = service.repairMissingRows(source, target, table, BY_UPDATED, progress,
+                audit(progress), ctx);
+
+        assertThat(repair.isHandled()).isFalse();
+        assertThat(repair.getReason()).contains("ceiling of 2");
+        assertThat(count(target)).isEqualTo(8);
+        assertThat(dialect.pages).isEqualTo(2);
+    }
+
     @Test
     void targetOnlyKeysOnTheFirstPageDoNotHideMissingSourceKeys() throws SQLException {
         // A range short overall can still have surplus target-only keys below the first
@@ -164,14 +224,7 @@ class DataSyncServiceRowDriftRepairTest {
         SyncProperties properties = new SyncProperties();
         properties.setChunkSize(2);
         service = new DataSyncService(properties);
-        SyncContext noWindowCtx = ctx.toBuilder()
-                .sourceDialect(new GenericSqlDialect() {
-                    @Override
-                    public boolean supportsWindowFunctions() {
-                        return false;
-                    }
-                })
-                .build();
+        SyncContext noWindowCtx = ctx.toBuilder().sourceDialect(new NoWindowDialect()).build();
         SyncProgress progress = progress();
 
         DataSyncService.RowDriftRepair repair =

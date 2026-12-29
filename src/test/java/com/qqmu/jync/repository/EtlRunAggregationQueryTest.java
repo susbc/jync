@@ -46,6 +46,7 @@ class EtlRunAggregationQueryTest {
 
         assertThat(repository.countByOccurredAtBetween(BASE, TO)).isEqualTo(2);
         assertThat(repository.sumAffectedRowsBetween(BASE, TO)).isEqualTo(10);
+        assertThat(repository.activityTotalsBetween(BASE, TO)).isEqualTo(new ActivityTotals(2L, 10L));
     }
 
     @Test
@@ -57,6 +58,7 @@ class EtlRunAggregationQueryTest {
 
         assertThat(repository.countByOccurredAtBetween(BASE, TO)).isEqualTo(1);
         assertThat(repository.sumAffectedRowsBetween(BASE, TO)).isZero();
+        assertThat(repository.activityTotalsBetween(BASE, TO)).isEqualTo(new ActivityTotals(1L, 0L));
     }
 
     /** An empty window must read as zero; a null sum would print as a broken tile. */
@@ -64,6 +66,7 @@ class EtlRunAggregationQueryTest {
     void anEmptyWindowSumsToZero() {
         assertThat(repository.countByOccurredAtBetween(BASE, TO)).isZero();
         assertThat(repository.sumAffectedRowsBetween(BASE, TO)).isZero();
+        assertThat(repository.activityTotalsBetween(BASE, TO)).isEqualTo(new ActivityTotals(0L, 0L));
     }
 
     private static EtlRun run(Instant occurredAt, Integer affectedRows) {

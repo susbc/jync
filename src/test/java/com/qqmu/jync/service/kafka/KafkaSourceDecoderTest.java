@@ -210,6 +210,17 @@ class KafkaSourceDecoderTest {
                                 .isEqualTo("error.project.kafkaSource.event.invalid"));
     }
 
+    @Test
+    void invalidJsonDoesNotExposePayloadExcerptsInTheRetryDetail() {
+        for (var record : java.util.List.of(record(null, "confidential"),
+                record("confidential", null))) {
+            assertThatThrownBy(() -> decoder.decode(record, new SyncConfig()))
+                    .isInstanceOf(KafkaSourceFormatException.class)
+                    .hasMessageContaining("jync-changes-0@1")
+                    .hasMessageNotContaining("confidential");
+        }
+    }
+
     private static ConsumerRecord<String, String> record(String key, String value) {
         return new ConsumerRecord<>("jync-changes", 0, 1L, key, value);
     }

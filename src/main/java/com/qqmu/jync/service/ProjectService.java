@@ -1202,7 +1202,7 @@ public class ProjectService {
             if (fanoutProgress != null) {
                 fanoutProgress.deleteByProjectIdAndTargetDbId(projectId, targetId);
             }
-            for (String suffix : List.of(".log", ".offset", ".failed")) {
+            for (String suffix : List.of(".log", ".offset", ".failed", ".log.tmp", ".offset.tmp")) {
                 try {
                     java.nio.file.Files.deleteIfExists(dir.resolve(targetId + suffix));
                 } catch (java.io.IOException e) {

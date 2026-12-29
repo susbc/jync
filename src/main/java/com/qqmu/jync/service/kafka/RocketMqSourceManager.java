@@ -160,7 +160,7 @@ public class RocketMqSourceManager {
                         return ConsumeOrderlyStatus.SUSPEND_CURRENT_QUEUE_A_MOMENT;
                     }
                     processor.lastError = null;
-                    processor.clearPoisonState();
+                    processor.poison.acknowledge(messages, RocketMqSourceManager::positionOf);
                     processor.resetFailures();
                     return ConsumeOrderlyStatus.SUCCESS;
                 } catch (KafkaSourceFormatException e) {
@@ -177,7 +177,7 @@ public class RocketMqSourceManager {
                     return ConsumeOrderlyStatus.SUSPEND_CURRENT_QUEUE_A_MOMENT;
                 } catch (Exception e) {
                     context.setSuspendCurrentQueueTimeMillis(suspendDelayMs(messages));
-                    processor.lastError = e.getMessage() == null ? e.toString() : e.getMessage();
+                    processor.lastError = MqSourceBatch.failureDetail(e);
                     log.warn("RocketMQ source project {} failed: {}", projectId,
                             processor.lastError);
                     if (!processor.stopped.get()) {
@@ -468,6 +468,12 @@ public class RocketMqSourceManager {
                                 SyncLockService.LockHandle lock) {
     }
 
+    static String positionOf(MessageExt message) {
+        // Queue ids are scoped to one broker, so include the broker in the identity.
+        return message.getTopic() + "/" + message.getBrokerName() + "/"
+                + message.getQueueId() + "@" + message.getQueueOffset();
+    }
+
     private final class Processor {
         private final Project project;
         private final SyncConfig config;
@@ -576,6 +582,7 @@ public class RocketMqSourceManager {
                 String key = message.getKeys();
                 String value = message.getBody() == null ? null
                         : new String(message.getBody(), java.nio.charset.StandardCharsets.UTF_8);
+                String position = positionOf(message);
                 Optional<KafkaSourceEvent> decoded;
                 try {
                     decoded = decoder.decode(message.getTopic(),
@@ -583,10 +590,7 @@ public class RocketMqSourceManager {
                     if (decoded.isPresent()) {
                         KafkaSourceEvent event = decoded.get();
                         bindings.checkSchema(event.schema(), event.table());
-                        items.add(new MqSourceBatch.Item(event,
-                                event.op() == KafkaSourceEvent.Op.DELETE
-                                        ? MqSourceBatch.ItemOp.DELETE
-                                        : MqSourceBatch.ItemOp.UPSERT));
+                        items.add(new MqSourceBatch.Item(event, position));
                     }
                 } catch (KafkaSourceFormatException e) {
                     if ("error.project.kafkaSource.schemaConflict".equals(e.messageKey())) {
@@ -596,8 +600,7 @@ public class RocketMqSourceManager {
                     }
                     // Count attempts per record, not via broker reconsumeTimes: orderly
                     // SUSPEND increments every message of the batch together.
-                    String poisonKey = "rmq:" + message.getTopic() + ":"
-                            + message.getQueueId() + "@" + message.getQueueOffset();
+                    String poisonKey = "decode:" + position;
                     if (poison.isSkipped(poisonKey)) {
                         continue;
                     }
@@ -607,11 +610,9 @@ public class RocketMqSourceManager {
                     }
                     // Skip only this record, not the batch: the other messages must still be
                     // applied. Blocking the queue forever would strand every later event.
-                    log.error("RocketMQ source project {}: skipping poison message {}@{} after"
-                                    + " {} deliveries ({}): {}", project.getId(),
-                            message.getQueueId(), message.getQueueOffset(),
-                            attempts, e.messageKey(), e.getMessage());
-                    poison.markSkipped(poisonKey);
+                    log.error("RocketMQ source project {}: skipping poison message {} after"
+                                    + " {} deliveries ({})", project.getId(), position,
+                            attempts, e.messageKey());
                     continue;
                 }
             }
@@ -653,11 +654,6 @@ public class RocketMqSourceManager {
                     .map(item -> item.event().table().toUpperCase(java.util.Locale.ROOT))
                     .distinct().count());
             taskStore.recordBatchOutcome(project.getId(), result);
-        }
-
-        /** Clears per-record retry state after a successful delivery, including empty batches. */
-        private void clearPoisonState() {
-            poison.clear();
         }
 
         private boolean renewLease() {

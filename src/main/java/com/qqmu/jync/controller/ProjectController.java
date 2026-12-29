@@ -1801,6 +1801,8 @@ public class ProjectController {
                                 com.qqmu.jync.model.FanoutPosition::getTargetDbId,
                                 java.util.function.Function.identity(), (a, b) -> a));
         List<Map<String, Object>> statuses = new ArrayList<>();
+        java.nio.file.Path spoolDir = java.nio.file.Path.of("data", "fanout",
+                String.valueOf(projectId));
         for (Long targetId : ids) {
             Map<String, Object> row = new LinkedHashMap<>();
             row.put("targetId", targetId);
@@ -1845,17 +1847,18 @@ public class ProjectController {
             } else {
                 row.put("file", null);
             }
-            java.nio.file.Path spool = java.nio.file.Path.of("data", "fanout",
-                    String.valueOf(projectId), targetId + ".log");
-            try {
-                long spoolBytes = java.nio.file.Files.exists(spool)
-                        ? java.nio.file.Files.size(spool) : 0L;
-                row.put("spoolBytes", spoolBytes);
-                row.put("spoolText", com.qqmu.jync.util.SizeFormat.bytes(spoolBytes));
-            } catch (java.io.IOException e) {
-                row.put("spoolBytes", 0L);
-                row.put("spoolText", com.qqmu.jync.util.SizeFormat.bytes(0L));
+            long spoolBytes = 0L;
+            long backlogBytes = 0L;
+            if (!"REDIS".equals(transport)) {
+                var usage = com.qqmu.jync.service.fanout.SpoolingEventTransport.usage(
+                        spoolDir, String.valueOf(targetId));
+                spoolBytes = usage.fileBytes();
+                backlogBytes = usage.pendingBytes();
             }
+            row.put("spoolBytes", spoolBytes);
+            row.put("spoolText", com.qqmu.jync.util.SizeFormat.bytes(spoolBytes));
+            row.put("backlogBytes", backlogBytes);
+            row.put("backlogText", com.qqmu.jync.util.SizeFormat.bytes(backlogBytes));
             statuses.add(row);
         }
         attachWorkerStates(projectId, statuses);

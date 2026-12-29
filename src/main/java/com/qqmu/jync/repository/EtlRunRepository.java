@@ -37,11 +37,12 @@ public interface EtlRunRepository extends JpaRepository<EtlRun, Long>,
     List<Object[]> hourlySeriesBetween(@Param("since") Instant since,
                                        @Param("until") Instant until);
 
-    /**
-     * The 24-hour tiles: how many runs happened and what they wrote. The list above would
-     * answer the same question by loading every run entity into memory, once per ten-second
-     * refresh of the dashboard.
-     */
+    /** Same inclusive window and all-run semantics as the dashboard's hourly chart. */
+    @Query("select new com.qqmu.jync.repository.ActivityTotals("
+            + "count(r), coalesce(sum(r.affectedRows), 0)) from EtlRun r "
+            + "where r.occurredAt >= :from and r.occurredAt <= :to")
+    ActivityTotals activityTotalsBetween(@Param("from") Instant from, @Param("to") Instant to);
+
     long countByOccurredAtBetween(Instant from, Instant to);
 
     /** The digest needs the number, not two hundred entity rows. */

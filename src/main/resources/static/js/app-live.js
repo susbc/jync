@@ -369,10 +369,7 @@
     }
 
     function refresh() {
-      // Pause while the CPU top-process overlay is open or keyboard focus is inside the
-      // gauge row: the response would be discarded anyway, so skip the request entirely.
-      if (inFlight || row.contains(document.activeElement)
-          || row.querySelector('.gauge.is-pinned')) return;
+      if (inFlight) return;
       inFlight = true;
       fetch(refreshUrl, { cache: 'no-store' })
         .then(function (response) {
@@ -538,8 +535,12 @@
     // URL 以服务端渲染的 data-refresh-url 为准（含 context path）
     var refreshUrl = row.getAttribute('data-refresh-url') || '/dashboard/resource-gauges';
 
+    function interacting() {
+      return row.contains(document.activeElement) || row.querySelector('.gauge.is-pinned');
+    }
+
     function refresh() {
-      if (inFlight) return;
+      if (inFlight || interacting()) return;
       inFlight = true;
       fetch(refreshUrl, { cache: 'no-store' })
         .then(function (response) {
@@ -557,8 +558,7 @@
           }
           // 键盘焦点正在某个环上、或 CPU 浮层被点开（top5 进程榜）时就别换 DOM：
           // 换掉会丢焦点、收起浮层。内容没变也不必重画。
-          if (row.contains(document.activeElement) || row.querySelector('.gauge.is-pinned')
-              || row.innerHTML === freshRow.innerHTML) {
+          if (interacting() || row.innerHTML === freshRow.innerHTML) {
             return;
           }
           row.innerHTML = freshRow.innerHTML;

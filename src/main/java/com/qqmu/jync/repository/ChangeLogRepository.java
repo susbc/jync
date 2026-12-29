@@ -297,6 +297,11 @@ public interface ChangeLogRepository extends JpaRepository<ChangeLog, Long> {
      * are real: a change stamped in the future (a node whose clock runs ahead) must not sit in
      * a "last 24 hours" total that the chart can never show.
      */
+    @Query("select new com.qqmu.jync.repository.ActivityTotals("
+            + "count(c), coalesce(sum(c.affectedRows), 0)) from ChangeLog c "
+            + "where c.occurredAt >= :from and c.occurredAt <= :to")
+    ActivityTotals activityTotalsBetween(@Param("from") Instant from, @Param("to") Instant to);
+
     long countByOccurredAtBetween(Instant from, Instant to);
 
     @Query("select coalesce(sum(c.affectedRows), 0) from ChangeLog c "

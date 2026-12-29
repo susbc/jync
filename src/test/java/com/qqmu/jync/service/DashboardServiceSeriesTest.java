@@ -10,6 +10,7 @@ import java.util.List;
 
 import org.junit.jupiter.api.Test;
 
+import com.qqmu.jync.repository.ActivityTotals;
 import com.qqmu.jync.repository.ChangeLogRepository;
 import com.qqmu.jync.repository.DatabaseConfigRepository;
 import com.qqmu.jync.repository.EtlBatchRepository;
@@ -169,13 +170,13 @@ class DashboardServiceSeriesTest {
         when(changeLogRepository.hourlySeriesBetween(any(), any())).thenReturn(List.<Object[]>of(
                 hourRow("2026-01-01T10:00:00Z", 3, 12),
                 hourRow("2025-12-31T20:00:00Z", 1, 4)));
-        when(changeLogRepository.countByOccurredAtBetween(any(), any())).thenReturn(4L);
-        when(changeLogRepository.sumAffectedRowsBetween(any(), any())).thenReturn(16L);
+        when(changeLogRepository.activityTotalsBetween(any(), any()))
+                .thenReturn(new ActivityTotals(4L, 16L));
         // The same two runs seen by both queries: the tile's aggregates and the chart's buckets.
         when(etlRunRepository.hourlySeriesBetween(any(), any())).thenReturn(List.<Object[]>of(
                 hourRow("2026-01-01T10:00:00Z", 2, 10)));
-        when(etlRunRepository.countByOccurredAtBetween(any(), any())).thenReturn(2L);
-        when(etlRunRepository.sumAffectedRowsBetween(any(), any())).thenReturn(10L);
+        when(etlRunRepository.activityTotalsBetween(any(), any()))
+                .thenReturn(new ActivityTotals(2L, 10L));
 
         DashboardService.Stats stats = service.collect(now);
         DashboardService.MultiSeriesActivity series = service.multiSeriesActivitySeries(now);
@@ -185,15 +186,11 @@ class DashboardServiceSeriesTest {
         assertThat(stats.getRowsToday())
                 .isEqualTo(series.totalSyncRows() + series.totalEtlRows());
         org.mockito.Mockito.verify(changeLogRepository)
-                .countByOccurredAtBetween(windowStart, now);
-        org.mockito.Mockito.verify(changeLogRepository)
-                .sumAffectedRowsBetween(windowStart, now);
+                .activityTotalsBetween(windowStart, now);
         org.mockito.Mockito.verify(changeLogRepository)
                 .hourlySeriesBetween(windowStart, now);
         org.mockito.Mockito.verify(etlRunRepository)
-                .countByOccurredAtBetween(windowStart, now);
-        org.mockito.Mockito.verify(etlRunRepository)
-                .sumAffectedRowsBetween(windowStart, now);
+                .activityTotalsBetween(windowStart, now);
     }
 
     /**
@@ -204,15 +201,23 @@ class DashboardServiceSeriesTest {
     @Test
     void theTilesSumBothSyncAndEtlActivity() {
         Instant now = Instant.parse("2026-01-01T10:25:00Z");
-        when(changeLogRepository.countByOccurredAtBetween(any(), any())).thenReturn(4L);
-        when(changeLogRepository.sumAffectedRowsBetween(any(), any())).thenReturn(16L);
-        when(etlRunRepository.countByOccurredAtBetween(any(), any())).thenReturn(2L);
-        when(etlRunRepository.sumAffectedRowsBetween(any(), any())).thenReturn(10L);
+        when(changeLogRepository.activityTotalsBetween(any(), any()))
+                .thenReturn(new ActivityTotals(4L, 16L));
+        when(etlRunRepository.activityTotalsBetween(any(), any()))
+                .thenReturn(new ActivityTotals(2L, 10L));
 
         DashboardService.Stats stats = service.collect(now);
 
         assertThat(stats.getChangesToday()).isEqualTo(6);
         assertThat(stats.getRowsToday()).isEqualTo(26);
+    }
+
+    @Test
+    void liveStatsUseOneAggregatePerHistoryTableWithoutFetchingActivity() {
+        service.collectWithoutActivity();
+        org.mockito.Mockito.verify(changeLogRepository).activityTotalsBetween(any(), any());
+        org.mockito.Mockito.verify(etlRunRepository).activityTotalsBetween(any(), any());
+        org.mockito.Mockito.verifyNoMoreInteractions(changeLogRepository, etlRunRepository);
     }
 
     @Test

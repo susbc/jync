@@ -1376,8 +1376,8 @@ public class DataSyncService {
                 // but it can still deliver NULL-cursor rows through the same bounded NULL
                 // scan used once a watermark exists (pk-range between full rescans), instead
                 // of idling forever and missing newly inserted NULL rows.
-                if (table.hasPrimaryKey() && !watermarkPresent
-                        && strategy.isIncremental() && cursorMayBeNull(table, strategy)) {
+                if (!watermarkPresent && table.hasPrimaryKey()
+                        && !strategy.isPseudoColumn() && cursorMayBeNull(table, strategy)) {
                     return incrementalNullCursorScan(sourceConn, targetConn, table, targetTable,
                             strategy, ctx, result);
                 }
@@ -2742,8 +2742,8 @@ public class DataSyncService {
      * non-NULL value at all (MAX(cursor) IS NULL). Uses the same bounded NULL scan as the
      * normal incremental window: a full NULL rescan at most once per refresh interval, and
      * between rescans only NULL rows with a primary key above the last covered key. The
-     * stored cursor stays null (there is no watermark to advance to); the NULL-scan state
-     * bounds later cycles, and once a non-NULL value appears the normal full reload runs.
+     * stored cursor, if any, stays unchanged. A later non-NULL watermark resumes the
+     * ordinary incremental window, or starts a reload if no cursor has ever been stored.
      */
     private TableSyncResult incrementalNullCursorScan(Connection sourceConn,
                                                       Connection targetConn, TableMeta table,
@@ -2753,13 +2753,18 @@ public class DataSyncService {
             throws SQLException {
         SqlDialect dialect = ctx.getSourceDialect();
         String cursorCol = KeysetChunker.sqlRef(dialect, strategy);
-        NullCursorPlan plan = planNullCursor(sourceConn, table, strategy, ctx, cursorCol);
+        if (!nullCursorWithinCap(sourceConn, table, strategy, ctx)) {
+            result.skipped = true;
+            result.deletionSyncStillValid = true;
+            result.skipReason = "NULL cursor scan exceeds sync.null-cursor-max-rows";
+            return result;
+        }
+        NullCursorPlan plan = planNullCursor(sourceConn, table, strategy, ctx, cursorCol, false);
         if (plan == null || plan.clause() == null || plan.clause().isEmpty()) {
             result.skipped = true;
             result.deletionSyncStillValid = true;
             result.skipReason = "Cursor column " + strategy.getColumn()
-                    + " has no non-NULL value yet; the one-time full load seeded the target,"
-                    + " and nothing can be delivered until it does";
+                    + " has no non-NULL value and no NULL scan is due";
             return result;
         }
         String qualified = dialect.qualify(ctx.getSourceSchema(), table.getName());
@@ -2789,8 +2794,15 @@ public class DataSyncService {
             throws SQLException {
         adviseCursorIndexOnce(sourceConn, table, strategy, ctx);
         String watermark = readHighWatermark(sourceConn, table, strategy, ctx);
+        boolean nullCursorTargetable = table.hasPrimaryKey()
+                && !strategy.isPseudoColumn() && cursorMayBeNull(table, strategy);
         if (watermark == null) {
-            // An empty source table: nothing to do, and nothing to advance.
+            // MAX is also NULL when the last non-NULL row disappeared. Keep the stored
+            // watermark but continue delivering rows that cannot enter a cursor window.
+            if (nullCursorTargetable) {
+                return incrementalNullCursorScan(sourceConn, targetConn, table, targetTable,
+                        strategy, ctx, result);
+            }
             return result;
         }
 
@@ -2821,8 +2833,6 @@ public class DataSyncService {
             result.error = "Unparseable high-watermark: " + watermark;
             return result;
         }
-        boolean nullCursorTargetable = table.hasPrimaryKey()
-                && !strategy.isPseudoColumn() && cursorMayBeNull(table, strategy);
         boolean rangeIsEmpty = lastCursor != null && !isAfter(upperBound, lastCursor);
         if (rangeIsEmpty && !nullCursorTargetable) {
             // Without a NULL-cursor branch there is nothing an empty range can deliver.
@@ -2849,14 +2859,14 @@ public class DataSyncService {
         if (strategy.isPseudoColumn()) {
             // ORA_ROWSCN is never NULL: no margin rows to re-deliver and no keyless-table
             // warning to raise.
-        } else if (table.hasPrimaryKey() && cursorMayBeNull(table, strategy)) {
+        } else if (nullCursorTargetable) {
             // NULL cursor rows cannot belong to any window. With a primary key the upsert
             // makes a replay a no-op. A declared NOT NULL cursor column skips the OR
             // entirely — on MySQL/SQL Server the mixed range/IS NULL predicate can
             // prevent a plain index range scan. A one-time probe still caps the case.
             if (nullCursorWithinCap(sourceConn, table, strategy, ctx)) {
                 NullCursorPlan plan = planNullCursor(sourceConn, table, strategy, ctx,
-                        cursorCol);
+                        cursorCol, true);
                 if (plan != null) {
                     selectSql += plan.clause();
                     nullCursorParams = plan.params();
@@ -3453,6 +3463,9 @@ public class DataSyncService {
         }
     }
 
+    /** A repair always reads bounded key pages, even with full-load chunking disabled. */
+    private static final int MAX_REPAIR_PAGE_KEYS = 100_000;
+
     /**
      * Repairs a short target without reloading it: walk the audited key range in index-only
      * key pages, compare the keys each side holds, and upsert only the rows that are missing.
@@ -3516,7 +3529,9 @@ public class DataSyncService {
         SqlDialect sourceDialect = ctx.getSourceDialect();
         SqlDialect targetDialect = ctx.getTargetDialect();
         Object bound = auditedBound(targetConn, ctx, table, strategy, cursor);
-        int pageSize = Math.max(1, properties.getChunkSize());
+        int chunkSize = properties.getChunkSize();
+        int pageSize = chunkSize > 0 ? Math.min(chunkSize, MAX_REPAIR_PAGE_KEYS)
+                : MAX_REPAIR_PAGE_KEYS;
 
         String targetTableName = ctx.getConfig().targetTableName(table.getName());
         List<String> targetPkColumns = targetSpellings(targetConn, ctx, targetTableName,
@@ -3545,7 +3560,7 @@ public class DataSyncService {
             collectMissingKeys(sourceConn, targetConn, sourceDialect, targetDialect,
                     ctx.getSourceSchema(), table.getName(), ctx.getTargetSchema(),
                     targetTableName, pkColumns, targetPkColumns, pkTypeNames,
-                    strategy, targetStrategy, bound, range, pageSize, missingKeys,
+                    strategy, targetStrategy, bound, range, pageSize, ceiling, missingKeys,
                     ctx.effectiveSourceType(), ctx.effectiveTargetType());
             if (missingKeys.size() > ceiling) {
                 return RowDriftRepair.unhandled(missingKeys.size() + " missing row(s) found"
@@ -3636,7 +3651,7 @@ public class DataSyncService {
                                     List<String> targetPkColumns, List<String> pkTypeNames,
                                     CursorStrategy strategy, CursorStrategy targetStrategy,
                                     Object bound, KeyRange range,
-                                    int pageSize, List<List<Object>> missingKeys,
+                                    int pageSize, int ceiling, List<List<Object>> missingKeys,
                                     DatabaseType sourceType, DatabaseType targetType)
             throws SQLException {
         // The lower edge moves page by page; the range's own upper edge always bounds it.
@@ -3652,17 +3667,17 @@ public class DataSyncService {
                 return;
             }
             List<Object> pageEnd = sourceKeys.get(sourceKeys.size() - 1);
-            Set<String> sourcePageKeys = new HashSet<>();
+            // Retain only keys from this source page. There can be arbitrarily many
+            // target-only keys between two adjacent source keys.
+            Set<String> unmatched = new HashSet<>();
             for (List<Object> key : sourceKeys) {
-                sourcePageKeys.add(normalizedKey(key));
+                unmatched.add(normalizedKey(key));
             }
-            Set<String> present = new HashSet<>();
             // The target window can hold more keys than the source window (rows deleted at
             // the source, or target-only extras). Page through the whole target window
             // instead of reading only its first page, or source keys past that page would
             // be reported missing and needlessly repaired.
             List<Object> targetLastPk = lastPk;
-            int found = 0;
             while (true) {
                 List<Object> targetParams = new ArrayList<>();
                 String targetSql = KeysetChunker.keyPageSql(targetDialect, targetSchema,
@@ -3674,19 +3689,22 @@ public class DataSyncService {
                     break;
                 }
                 for (List<Object> key : targetKeys) {
-                    String normalized = normalizedKey(key);
-                    if (present.add(normalized) && sourcePageKeys.contains(normalized)) {
-                        found++;
-                    }
+                    unmatched.remove(normalizedKey(key));
                 }
-                if (found >= sourcePageKeys.size() || targetKeys.size() < pageSize) {
+                if (unmatched.isEmpty() || targetKeys.size() < pageSize) {
                     break;
                 }
                 targetLastPk = targetKeys.get(targetKeys.size() - 1);
             }
-            for (List<Object> key : sourceKeys) {
-                if (!present.contains(normalizedKey(key))) {
-                    missingKeys.add(key);
+            if (!unmatched.isEmpty()) {
+                for (List<Object> key : sourceKeys) {
+                    if (unmatched.contains(normalizedKey(key))) {
+                        missingKeys.add(key);
+                        if (missingKeys.size() > ceiling) {
+                            // Surplus target rows can mask a much larger real deficit.
+                            return;
+                        }
+                    }
                 }
             }
             if (sourceKeys.size() < pageSize) {
@@ -3758,78 +3776,15 @@ public class DataSyncService {
                 sb.append(f);
             } else if (value instanceof Number) {
                 sb.append(new BigDecimal(value.toString()).stripTrailingZeros().toPlainString());
-            } else if (value instanceof Timestamp) {
-                // Nanos matter: two keys can share a millisecond.
-                Timestamp stamp = (Timestamp) value;
-                sb.append(instantKey(stamp.toInstant(), stamp.getNanos()));
-            } else if (value instanceof java.time.LocalDateTime) {
-                // The same wall clock a Timestamp carries, so a LocalDateTime key from one
-                // driver matches the Timestamp key from the other.
-                Timestamp stamp = Timestamp.valueOf((java.time.LocalDateTime) value);
-                sb.append(instantKey(stamp.toInstant(), stamp.getNanos()));
-            } else if (value instanceof java.time.LocalDate) {
-                Timestamp stamp = Timestamp.valueOf(
-                        ((java.time.LocalDate) value).atStartOfDay());
-                sb.append(instantKey(stamp.toInstant(), stamp.getNanos()));
-            } else if (value instanceof java.time.LocalTime) {
-                // java.sql.Time carries a wall clock the same way: as 1970-01-01 in the default
-                // zone, which is what the java.util.Date branch below renders for it. Without
-                // this branch LocalTime fell through to its toString and the two spellings of
-                // one TIME key never matched.
-                java.time.LocalTime time = (java.time.LocalTime) value;
-                Instant instant = time.atDate(java.time.LocalDate.of(1970, 1, 1))
-                        .atZone(java.time.ZoneId.systemDefault()).toInstant();
-                sb.append(instantKey(instant, time.getNano()));
-            } else if (value instanceof java.util.Date) {
-                // java.sql.Date / java.sql.Time land here: they carry no sub-millisecond part.
-                long millis = ((java.util.Date) value).getTime();
-                sb.append(instantKey(Instant.ofEpochMilli(millis),
-                        (int) Math.floorMod(millis, 1000L) * 1_000_000));
-            } else if (value instanceof java.time.OffsetDateTime) {
-                java.time.OffsetDateTime offset = (java.time.OffsetDateTime) value;
-                sb.append(instantKey(offset.toInstant(), offset.getNano()));
-            } else if (value instanceof java.time.ZonedDateTime) {
-                java.time.ZonedDateTime zoned = (java.time.ZonedDateTime) value;
-                sb.append(instantKey(zoned.toInstant(), zoned.getNano()));
-            } else if (value instanceof java.time.Instant) {
-                Instant instant = (Instant) value;
-                sb.append(instantKey(instant, instant.getNano()));
-            } else if (value instanceof byte[]) {
-                sb.append(java.util.Arrays.toString((byte[]) value));
-            } else if (value instanceof CharSequence) {
-                // Same rule as keyPartOf: a fixed-width CHAR comes back blank-padded from
-                // Oracle, DB2, SQL Server and H2 but trimmed from MySQL-family drivers, and
-                // the same logical column may be CHAR on one side and VARCHAR on the other.
-                // SQL treats CHAR trailing blanks as insignificant, so leaving the padding in
-                // makes every row of such a column look missing or drifted across families.
-                // The cost is that a VARCHAR value genuinely ending in spaces loses them
-                // here too, which can only hide a target-side edit of that whitespace.
-                String text = trimTrailingSpaces(value.toString());
-                java.time.LocalDateTime wall = wallClockOf(text);
-                if (wall != null) {
-                    sb.append(instantKey(wall.atZone(java.time.ZoneId.systemDefault())
-                            .toInstant(), wall.getNano()));
-                } else {
-                    sb.append(text);
-                }
+            } else if (value instanceof byte[] bytes) {
+                sb.append(java.util.Arrays.toString(bytes));
             } else {
-                sb.append(value);
+                // Use the same temporal and CHAR normalization as deletion detection.
+                sb.append(keyPartOf(value));
             }
             sb.append('\u0001');
         }
         return sb.toString();
-    }
-
-    /**
-     * One instant as {@code epochSecond:nanosOfSecond}.
-     *
-     * <p>Every temporal branch of {@link #normalizedKey(List)} funnels through this, so two
-     * drivers returning the same value as different {@code java.time} / {@code java.sql}
-     * types still produce the same key. Nanos are kept separate from the millisecond part
-     * because a {@link Timestamp} carries both and two keys can share a millisecond.
-     */
-    private static String instantKey(Instant instant, int nanos) {
-        return instant.getEpochSecond() + ":" + nanos;
     }
 
     /**
@@ -11972,7 +11927,7 @@ public class DataSyncService {
      */
     private NullCursorPlan planNullCursor(Connection sourceConn, TableMeta table,
                                           CursorStrategy strategy, SyncContext ctx,
-                                          String cursorCol) {
+                                          String cursorCol, boolean watermarkPresent) {
         long refreshMs = properties.getNullCursorRefreshMs();
         String key = cacheProjectId(ctx) + "|"
                 + (ctx.getSourceSchema() == null ? "" : ctx.getSourceSchema()) + "|"
@@ -11982,7 +11937,11 @@ public class DataSyncService {
         // an OR-cursor-IS-NULL predicate (and for composite/binary PKs a full NULL scan).
         // Probe with a one-row query at most once per refresh interval; a new NULL row is
         // still discovered within that interval, never silently skipped.
-        if (refreshMs > 0) {
+        if (!watermarkPresent) {
+            // The previous non-NULL window may have cached "no NULL rows". Once MAX is
+            // NULL every remaining row qualifies, so that negative probe no longer applies.
+            nullCursorPresence.remove(key);
+        } else if (refreshMs > 0) {
             NullCursorPresence presence = nullCursorPresence.get(key);
             if (presence == null || now - presence.checkedAt() >= refreshMs) {
                 Boolean hasNull = probeNullCursorPresence(sourceConn, table, strategy, ctx,
@@ -14428,12 +14387,14 @@ public class DataSyncService {
         // way before comparing: otherwise every cleansed key looks "deleted at source" and
         // deletion sync wipes the whole table.
         ColumnCleanser cleanser = ColumnCleanser.forTable(ctx.getConfig(), table.getName());
+        KeyColumnTypes sourceTypes;
         try (Statement st = sourceConn.createStatement()) {
             JdbcUtil.applyQueryTimeout(st, properties.getQueryTimeoutSeconds());
             try (ResultSet rs = st.executeQuery(sourceSql)) {
-                KeyColumnTypes meta = keyColumnTypes(rs, pk.size());
+                sourceTypes = keyColumnTypes(rs, pk.size());
                 while (rs.next()) {
-                    sourceKeys.add(cleansedKeyOf(cleanser, pk, rs, ctx.effectiveSourceType(), meta));
+                    sourceKeys.add(cleansedKeyOf(cleanser, pk, rs, ctx.effectiveSourceType(),
+                            sourceTypes));
                 }
             }
         }
@@ -14446,6 +14407,9 @@ public class DataSyncService {
             JdbcUtil.applyQueryTimeout(st, properties.getQueryTimeoutSeconds());
             try (ResultSet rs = st.executeQuery(targetSql)) {
                 KeyColumnTypes meta = keyColumnTypes(rs, pk.size());
+                if (!canCompareDeletionKeys(table, sourceTypes, meta)) {
+                    return 0;
+                }
                 while (rs.next()) {
                     if (!sourceKeys.contains(keyOf(rs, pk.size(), ctx.effectiveTargetType(), meta))) {
                         List<Object> values = new ArrayList<>(pk.size());
@@ -14562,17 +14526,21 @@ public class DataSyncService {
         try (PreparedStatement ps = targetConn.prepareStatement(deleteSql)) {
             JdbcUtil.applyQueryTimeout(ps, properties.getQueryTimeoutSeconds());
             while (true) {
-                List<Object[]> chunk = readTargetPage(targetConn, targetDialect,
+                KeyPage<List<Object[]>> targetPage = readTargetPage(targetConn, targetDialect,
                         lastKey == null ? firstPage : nextPage, targetPk, chunkKeys, lastKey,
                         ctx.effectiveTargetType());
+                List<Object[]> chunk = targetPage.keys();
                 if (chunk.isEmpty()) {
                     break;
                 }
-                java.util.Set<String> stillInSource = sourceKeysOf(sourceConn, sourceRef,
+                KeyPage<Set<String>> sourcePage = sourceKeysOf(sourceConn, sourceRef,
                         sourceColumns, pk, sourceDialect, ctx.effectiveSourceType(), chunk,
                         table);
+                if (!canCompareDeletionKeys(table, sourcePage.columns(), targetPage.columns())) {
+                    break;
+                }
                 for (Object[] row : chunk) {
-                    if (stillInSource.contains(renderKey(row))) {
+                    if (sourcePage.keys().contains(renderKey(row))) {
                         continue;
                     }
                     // 与整表比对同一条纪律:只有真要删的时候才关自动提交,恢复动作由驱动
@@ -14632,11 +14600,13 @@ public class DataSyncService {
         return deleted;
     }
 
+    private record KeyPage<T>(T keys, KeyColumnTypes columns) {
+    }
+
     /** One page of target keys, in primary-key order, after {@code lastKey} when given. */
-    private List<Object[]> readTargetPage(Connection conn, SqlDialect dialect, String sql,
-                                          List<String> pk, int chunkKeys, Object[] lastKey,
-                                          DatabaseType type)
-            throws SQLException {
+    private KeyPage<List<Object[]>> readTargetPage(Connection conn, SqlDialect dialect, String sql,
+                                                   List<String> pk, int chunkKeys, Object[] lastKey,
+                                                   DatabaseType type) throws SQLException {
         try (PreparedStatement ps = conn.prepareStatement(sql)) {
             // setMaxRows is portable where LIMIT / TOP / FETCH FIRST are not.
             ps.setMaxRows(chunkKeys);
@@ -14661,7 +14631,7 @@ public class DataSyncService {
                     }
                     rows.add(row);
                 }
-                return rows;
+                return new KeyPage<>(rows, meta);
             }
         }
     }
@@ -14691,7 +14661,7 @@ public class DataSyncService {
      * numeric ordering — and a key the source sorts outside the range would look deleted
      * and be removed from the target.
      */
-    private java.util.Set<String> sourceKeysOf(Connection conn, String sourceRef,
+    private KeyPage<Set<String>> sourceKeysOf(Connection conn, String sourceRef,
                                                String sourceColumns, List<String> pk,
                                                SqlDialect dialect, DatabaseType sourceType,
                                                List<Object[]> chunk, TableMeta sourceTable)
@@ -14723,8 +14693,8 @@ public class DataSyncService {
                 while (rs.next()) {
                     keys.add(keyOf(rs, pk.size(), sourceType, meta));
                 }
+                return new KeyPage<>(keys, meta);
             }
-            return keys;
         }
         try (PreparedStatement ps = conn.prepareStatement(sql)) {
             JdbcUtil.applyQueryTimeout(ps, properties.getQueryTimeoutSeconds());
@@ -14739,9 +14709,9 @@ public class DataSyncService {
                 while (rs.next()) {
                     keys.add(keyOf(rs, pk.size(), sourceType, meta));
                 }
+                return new KeyPage<>(keys, meta);
             }
         }
-        return keys;
     }
 
     /**
@@ -14828,18 +14798,72 @@ public class DataSyncService {
     }
 
     /** Result-set metadata snapshots reused across every row of a key scan. */
-    private record KeyColumnTypes(int[] types, String[] typeNames) {
+    private record KeyColumnTypes(int[] types, String[] typeNames, Integer[] timeScales) {
     }
 
     private static KeyColumnTypes keyColumnTypes(ResultSet rs, int count) throws SQLException {
         ResultSetMetaData meta = rs.getMetaData();
         int[] types = new int[count];
         String[] names = new String[count];
+        Integer[] timeScales = new Integer[count];
         for (int i = 0; i < count; i++) {
             types[i] = meta.getColumnType(i + 1);
             names[i] = meta.getColumnTypeName(i + 1);
+            timeScales[i] = switch (types[i]) {
+                case Types.TIMESTAMP, Types.TIMESTAMP_WITH_TIMEZONE, Types.TIME,
+                        Types.TIME_WITH_TIMEZONE -> fractionalSeconds(meta, i + 1);
+                case Types.DATE -> 0;
+                default -> null;
+            };
         }
-        return new KeyColumnTypes(types, names);
+        return new KeyColumnTypes(types, names, timeScales);
+    }
+
+    private static int fractionalSeconds(ResultSetMetaData meta, int index) {
+        try {
+            return meta.getScale(index);
+        } catch (SQLException | UnsupportedOperationException | AbstractMethodError e) {
+            // Some drivers do not expose a scale. Key-only repair can still read these
+            // columns, but deletion must not assume that rounding was lossless.
+            return -1;
+        }
+    }
+
+    /**
+     * A narrower target may have rounded a live key. The source equality lookup may then
+     * return nothing, so check both projections even if the source result set is empty.
+     */
+    private static boolean canCompareDeletionKeys(TableMeta table, KeyColumnTypes source,
+                                                   KeyColumnTypes target) {
+        for (int i = 0; i < source.types().length; i++) {
+            Integer sourceScale = source.timeScales()[i];
+            Integer targetScale = target.timeScales()[i];
+            if (sourceScale == null || targetScale == null) {
+                // A text column has no declared fractional precision. Its value may be
+                // rounded on conversion even when the timestamp column has a known scale.
+                int from = source.types()[i];
+                int to = target.types()[i];
+                if (timestampAndText(from, to) || timestampAndText(to, from)) {
+                    log.warn("Skipping deletion sync for {}: key {} mixes timestamp and text"
+                                    + " columns with unverifiable precision",
+                            table.getName(), table.getPrimaryKeys().get(i));
+                    return false;
+                }
+                continue;
+            }
+            if (sourceScale < 0 || targetScale < 0 || sourceScale > targetScale) {
+                log.warn("Skipping deletion sync for {}: key {} may lose fractional seconds"
+                                + " (source scale {}, target scale {}, negative means unknown)",
+                        table.getName(), table.getPrimaryKeys().get(i), sourceScale, targetScale);
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static boolean timestampAndText(int temporal, int text) {
+        return (temporal == Types.TIMESTAMP || temporal == Types.TIMESTAMP_WITH_TIMEZONE)
+                && JdbcRowMapper.isTextType(text);
     }
 
     private static Object keyColumn(ResultSet rs, int oneBasedIndex, KeyColumnTypes meta,
@@ -14880,38 +14904,33 @@ public class DataSyncService {
                 // NaN / Infinity have no decimal form; fall through to the raw text.
             }
         }
-        if (value instanceof java.util.Date) {
-            // Covers java.sql Date/Time/Timestamp: epoch millis, immune to formatting and
-            // fractional-second differences between drivers.
-            return Long.toString(((java.util.Date) value).getTime());
+        if (value instanceof Timestamp stamp) {
+            // Timestamp extends Date, but getTime() loses the sub-millisecond part of a PK.
+            return instantKey(stamp.toInstant());
         }
-        if (value instanceof java.time.Instant) {
-            return Long.toString(((java.time.Instant) value).toEpochMilli());
+        if (value instanceof java.util.Date date) {
+            // java.sql.Date and java.sql.Time do not support toInstant().
+            return instantKey(Instant.ofEpochMilli(date.getTime()));
         }
-        if (value instanceof java.time.LocalDateTime) {
-            return Long.toString(((java.time.LocalDateTime) value)
-                    .atZone(java.time.ZoneId.systemDefault()).toInstant().toEpochMilli());
+        if (value instanceof Instant instant) {
+            return instantKey(instant);
         }
-        if (value instanceof java.time.OffsetDateTime) {
-            return Long.toString(((java.time.OffsetDateTime) value).toInstant().toEpochMilli());
+        if (value instanceof LocalDateTime wall) {
+            return instantKey(wall.atZone(java.time.ZoneId.systemDefault()).toInstant());
         }
-        if (value instanceof java.time.ZonedDateTime) {
-            return Long.toString(((java.time.ZonedDateTime) value).toInstant().toEpochMilli());
+        if (value instanceof java.time.OffsetDateTime offset) {
+            return instantKey(offset.toInstant());
         }
-        // Date-only and time-only values are rendered as epoch milliseconds, the same space as
-        // java.sql.Date and java.sql.Time (both extend java.util.Date and are handled above).
-        // Epoch day / nano-of-day would be a fine canonical form by itself, but it disagrees
-        // with the legacy types: a DATE key read as LocalDate by one driver and as java.sql.Date
-        // by the other would then compare unequal, painting every target row as deleted at
-        // source. Same reasoning as the LocalDateTime branch, which agrees with Timestamp.
-        if (value instanceof java.time.LocalDate) {
-            return Long.toString(((java.time.LocalDate) value)
-                    .atStartOfDay(java.time.ZoneId.systemDefault()).toInstant().toEpochMilli());
+        if (value instanceof java.time.ZonedDateTime zoned) {
+            return instantKey(zoned.toInstant());
         }
-        if (value instanceof java.time.LocalTime) {
-            return Long.toString(((java.time.LocalTime) value)
-                    .atDate(java.time.LocalDate.of(1970, 1, 1))
-                    .atZone(java.time.ZoneId.systemDefault()).toInstant().toEpochMilli());
+        // Match the reference date and zone carried by java.sql.Date / java.sql.Time.
+        if (value instanceof java.time.LocalDate day) {
+            return instantKey(day.atStartOfDay(java.time.ZoneId.systemDefault()).toInstant());
+        }
+        if (value instanceof java.time.LocalTime time) {
+            return instantKey(time.atDate(java.time.LocalDate.of(1970, 1, 1))
+                    .atZone(java.time.ZoneId.systemDefault()).toInstant());
         }
         if (value instanceof CharSequence) {
             // Fixed-width CHAR comes back blank-padded from Oracle, DB2 and SQL Server but
@@ -14922,14 +14941,17 @@ public class DataSyncService {
             String text = trimTrailingSpaces(value.toString());
             // MySQL renders TIMESTAMP/DATETIME as the server's wall-clock text (see
             // JdbcRowMapper.readTemporal), while every other family hands back a temporal
-            // object. Without this branch the same key rendered as text on one side and as
-            // epoch millis on the other, and a delete comparison emptied the target.
-            java.time.LocalDateTime wall = wallClockOf(text);
+            // object. Either way the fractional seconds must survive comparison.
+            LocalDateTime wall = wallClockOf(text);
             return wall == null ? text
-                    : Long.toString(wall.atZone(java.time.ZoneId.systemDefault())
-                            .toInstant().toEpochMilli());
+                    : instantKey(wall.atZone(java.time.ZoneId.systemDefault()).toInstant());
         }
         return String.valueOf(value);
+    }
+
+    /** Preserve fractions even when two distinct keys fall in the same millisecond. */
+    private static String instantKey(Instant instant) {
+        return instant.getEpochSecond() + ":" + instant.getNano();
     }
 
     /** A wall-clock key rendered by a driver ("2026-11-21 21:06:00[.f]"), or null. */

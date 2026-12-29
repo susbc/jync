@@ -109,6 +109,22 @@ class EtlRunnerResumeKeyTextTest {
     }
 
     @Test
+    void anOutOfRangeUnsignedKeyIsRejectedBeforeWritingTheBatch() {
+        List<EtlSourceColumn> columns = List.of(
+                new EtlSourceColumn("id", Types.INTEGER, "INT", null, null, true),
+                new EtlSourceColumn("updatedAt", Types.BIGINT, "BIGINT UNSIGNED", 20, 0, false));
+        String tooLarge = "18446744073709551616";
+        EtlRunResult result = run(new FakeJdbcSource(columns,
+                new Object[]{1, new java.math.BigInteger(tooLarge)}, tooLarge),
+                h2Config(1L), task("updatedAt"));
+
+        assertThat(result.success()).isFalse();
+        assertThat(result.errorMessage()).isEqualTo("error.etl.resumeKey.unbindable:updatedAt");
+        assertThat(result.rowsWritten()).isZero();
+        assertThat(checkpoints.load(7L)).isNull();
+    }
+
+    @Test
     void aBinaryResumeKeyIsRefusedInsteadOfStoredAsLossyText() {
         // getString decodes raw bytes with the connection charset; setString re-encodes
         // them. The continuation would compare different bytes and skip or duplicate rows.

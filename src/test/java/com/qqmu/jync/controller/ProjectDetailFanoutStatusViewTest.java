@@ -7,8 +7,10 @@ import static org.springframework.security.test.web.servlet.request.SecurityMock
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
+import java.nio.file.Path;
 import java.time.Instant;
 import java.util.List;
+import java.util.Locale;
 import java.util.Optional;
 
 import org.junit.jupiter.api.Test;
@@ -35,6 +37,7 @@ import com.qqmu.jync.service.cdc.CdcPositionStore;
 import com.qqmu.jync.service.fanout.FanoutPositionStore;
 import com.qqmu.jync.service.fanout.FanoutRuntime;
 import com.qqmu.jync.service.fanout.FanoutRuntimeRegistry;
+import com.qqmu.jync.service.fanout.SpoolingEventTransport;
 import com.qqmu.jync.service.projection.redis.RedisTargetService;
 
 /**
@@ -105,6 +108,29 @@ class ProjectDetailFanoutStatusViewTest {
     }
 
     @Test
+    void localBacklogAndFileSizeAreLabeledSeparatelyInBothLanguages() throws Exception {
+        projectWithFanout().setFanoutTransport("SPOOL");
+        Path dir = Path.of("data", "fanout", "1");
+        try (var spool = org.mockito.Mockito.mockStatic(SpoolingEventTransport.class)) {
+            spool.when(() -> SpoolingEventTransport.usage(dir, "2"))
+                    .thenReturn(new SpoolingEventTransport.Usage(4096L, 1024L));
+            spool.when(() -> SpoolingEventTransport.usage(dir, "3"))
+                    .thenReturn(new SpoolingEventTransport.Usage(0L, 0L));
+
+            String english = mvc.perform(get("/projects/1/fanout-status")
+                            .locale(Locale.ENGLISH).with(asAdmin()))
+                    .andExpect(status().isOk()).andReturn().getResponse().getContentAsString();
+            assertThat(english).contains("Unacknowledged 1 KB", "File size 4 KB",
+                    "Unacknowledged 0 B", "File size 0 B");
+
+            String chinese = mvc.perform(get("/projects/1/fanout-status")
+                            .locale(Locale.SIMPLIFIED_CHINESE).with(asAdmin()))
+                    .andExpect(status().isOk()).andReturn().getResponse().getContentAsString();
+            assertThat(chinese).contains("未确认 1 KB", "文件大小 4 KB");
+        }
+    }
+
+    @Test
     void aKafkaFanoutTargetRendersUnderItsNegativeSyntheticId() throws Exception {
         SyncConfig config = projectWithFanout();
         config.setFanoutKafkaTargetIds(List.of(8L));
@@ -134,7 +160,7 @@ class ProjectDetailFanoutStatusViewTest {
                 .andReturn().getResponse().getContentAsString();
 
         assertThat(html).contains("Redis Stream");
-        assertThat(html).doesNotContain("spool");
+        assertThat(html).doesNotContain("spool", "Unacknowledged", "File size", "未确认", "文件大小");
     }
 
     @Test

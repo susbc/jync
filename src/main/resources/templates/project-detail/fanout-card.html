@@ -28,7 +28,7 @@
                     <th th:text="#{fanoutCard.target}">Target</th>
                     <th th:text="#{fanoutCard.position}">Position</th>
                     <th th:text="#{fanoutCard.lastAck}">Last ack</th>
-                    <th th:text="${config.fanoutTransport == 'REDIS'}
+                    <th th:text="${fanoutStatuses[0].transport == 'REDIS'}
                                  ? #{fanoutCard.backlogRedis} : #{fanoutCard.backlogSpool}">Backlog</th>
                     <th class="num" th:text="#{fanoutCard.applied}">Applied</th>
                     <th th:text="#{fanoutCard.worker}">Writer</th>
@@ -63,8 +63,12 @@
                     <td class="small muted"
                         th:text="${s.ageSeconds != null} ? #{option.fanoutAge(${s.ageSeconds})} : '—'">—</td>
                     <td>
-                        <span th:if="${s.transport != 'REDIS'}" class="fanout-spool-metric"
-                              th:text="${s.spoolText}">0 B</span>
+                        <th:block th:if="${s.transport != 'REDIS'}">
+                            <div class="fanout-spool-metric"
+                                 th:text="#{fanoutCard.unacknowledged(${s.backlogText})}">Unacknowledged 0 B</div>
+                            <div class="small muted"
+                                 th:text="#{fanoutCard.fileSize(${s.spoolText})}">File size 0 B</div>
+                        </th:block>
                         <span th:if="${s.transport == 'REDIS'}" class="fanout-transport-badge"
                               th:attr="data-tip=#{fanoutCard.redisBacklogHint}"
                               th:text="#{fanoutCard.redisBacklog}">Redis</span>

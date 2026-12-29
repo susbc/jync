@@ -401,7 +401,7 @@ final class JdbcEtlSource implements EtlSource {
                 case Types.SMALLINT:
                 case Types.INTEGER:
                 case Types.BIGINT:
-                    parsed = Long.parseLong(value);
+                    parsed = integralResumeKey(checkpoint.jdbcType(), value);
                     break;
                 case Types.NUMERIC:
                 case Types.DECIMAL:
@@ -534,6 +534,12 @@ final class JdbcEtlSource implements EtlSource {
     static boolean parsesBack(int jdbcType, String text) {
         try {
             switch (jdbcType) {
+                case Types.TINYINT:
+                case Types.SMALLINT:
+                case Types.INTEGER:
+                case Types.BIGINT:
+                    integralResumeKey(jdbcType, text);
+                    return true;
                 case Types.DATE:
                     Date.valueOf(text);
                     return true;
@@ -565,6 +571,23 @@ final class JdbcEtlSource implements EtlSource {
         } catch (IllegalArgumentException e) {
             return false;
         }
+    }
+
+    /**
+     * BIGINT UNSIGNED has the same JDBC code as signed BIGINT. Keep the ordinary setLong
+     * binding for signed values, but send the upper half of the unsigned range as an exact
+     * decimal. Validate the same range before saving a checkpoint and when reading it back.
+     */
+    private static Number integralResumeKey(int jdbcType, String text) {
+        String value = text.trim();
+        if (jdbcType == Types.BIGINT && value.length() >= 19 && !value.startsWith("-")) {
+            long bits = Long.parseUnsignedLong(value);
+            if (bits < 0) {
+                return new BigDecimal(value);
+            }
+            return bits;
+        }
+        return Long.valueOf(value);
     }
 
     /** The typed value as the ISO text {@link #bindResumeKey} expects, or null. */
@@ -638,7 +661,12 @@ final class JdbcEtlSource implements EtlSource {
                 case Types.SMALLINT:
                 case Types.INTEGER:
                 case Types.BIGINT:
-                    statement.setLong(1, Long.parseLong(value));
+                    Number key = integralResumeKey(checkpoint.jdbcType(), value);
+                    if (key instanceof BigDecimal decimal) {
+                        statement.setBigDecimal(1, decimal);
+                    } else {
+                        statement.setLong(1, key.longValue());
+                    }
                     break;
                 case Types.NUMERIC:
                 case Types.DECIMAL:

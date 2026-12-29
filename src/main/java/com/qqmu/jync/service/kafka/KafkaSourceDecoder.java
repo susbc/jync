@@ -112,7 +112,7 @@ public class KafkaSourceDecoder {
                     KafkaSourceEvent.Op.DELETE, pk, pk));
         }
         if (!"UPSERT".equals(normalized) && !"SNAPSHOT".equals(normalized)) {
-            throw invalid(where(topic, partition, offset), "unsupported op '" + op + "'");
+            throw invalid(where(topic, partition, offset), "unsupported op");
         }
         Map<String, Object> after = object(value.get("after"));
         if (after == null || after.isEmpty()) {
@@ -155,7 +155,7 @@ public class KafkaSourceDecoder {
             throw e;
         } catch (RuntimeException e) {
             throw invalid(where(topic, partition, offset),
-                    "value is not valid JSON: " + e.getMessage());
+                    "value is not valid JSON");
         }
     }
 
@@ -192,7 +192,7 @@ public class KafkaSourceDecoder {
         } catch (RuntimeException e) {
             if (required) {
                 throw invalid(where(topic, partition, offset),
-                        "key is not valid JSON: " + e.getMessage());
+                        "key is not valid JSON");
             }
             return null;
         }

@@ -26,6 +26,13 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Run browser script tests
+        run: node --test src/test/js/*.test.cjs
+
       - uses: actions/setup-java@v4
         with:
           distribution: temurin

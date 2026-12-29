@@ -303,18 +303,9 @@ class DataSyncServiceCursorRecoveryTest {
      */
     @Test
     void aNewNullCursorRowArrivesEvenWhenTheWatermarkHasNotMoved() throws SQLException {
-        exec(source, "ALTER TABLE ITEMS ADD SEQ BIGINT");
-        exec(target, "ALTER TABLE ITEMS ADD SEQ BIGINT");
+        TableMeta withSeq = nullableSequenceTable();
         exec(source, "INSERT INTO ITEMS VALUES"
                 + " (1, 'a', 10), (2, 'b', 20), (3, 'c', NULL)");
-        TableMeta withSeq = new TableMeta();
-        withSeq.setName("ITEMS");
-        withSeq.getColumns().add(column("ID", Types.BIGINT));
-        withSeq.getColumns().add(column("NAME", Types.VARCHAR));
-        com.qqmu.jync.dto.meta.ColumnMeta seq = column("SEQ", Types.BIGINT);
-        seq.setNullable(true);
-        withSeq.getColumns().add(seq);
-        withSeq.getPrimaryKeys().add("ID");
         CursorStrategy bySeq = CursorStrategy.identity("SEQ", Types.BIGINT,
                 "nullable numeric cursor");
 
@@ -336,6 +327,72 @@ class DataSyncServiceCursorRecoveryTest {
         assertThat(second.isSuccess()).isTrue();
         assertThat(targetName(4)).isEqualTo("d");
         assertThat(second.getNewCursorValue()).isNull();
+    }
+
+    @Test
+    void losingTheLastNonNullCursorKeepsDeliveringRowsWithoutMovingTheWatermark()
+            throws SQLException {
+        TableMeta withSeq = nullableSequenceTable();
+        CursorStrategy bySeq = CursorStrategy.identity("SEQ", Types.BIGINT, "nullable cursor");
+        SyncProgress progress = new SyncProgress();
+        progress.setInitialLoadDone(true);
+        progress.setLastSyncValue("0");
+        exec(source, "INSERT INTO ITEMS VALUES (1, 'first', 10)");
+        // This poll also caches a negative NULL-presence probe.
+        var first = service.syncTable(source, target, withSeq, bySeq, progress, ctx);
+        assertThat(first.getNewCursorValue()).isEqualTo("10");
+        progress.setLastSyncValue(first.getNewCursorValue());
+
+        exec(source, "DELETE FROM ITEMS");
+        exec(source, "INSERT INTO ITEMS VALUES (2, 'second', NULL)");
+        var nullOnly = service.syncTable(source, target, withSeq, bySeq, progress, ctx);
+        assertThat(nullOnly.isSuccess()).isTrue();
+        assertThat(nullOnly.isInitialLoad()).isFalse();
+        assertThat(nullOnly.getNewCursorValue()).isNull();
+        assertThat(targetName(2)).isEqualTo("second");
+
+        exec(source, "INSERT INTO ITEMS VALUES (3, 'third', NULL)");
+        var next = service.syncTable(source, target, withSeq, bySeq, progress, ctx);
+        assertThat(next.getRowsWritten()).isOne();
+        assertThat(targetName(3)).isEqualTo("third");
+        assertThat(progress.getLastSyncValue()).isEqualTo("10");
+
+        exec(source, "INSERT INTO ITEMS VALUES (4, 'fourth', 11)");
+        var resumed = service.syncTable(source, target, withSeq, bySeq, progress, ctx);
+        assertThat(resumed.isInitialLoad()).isFalse();
+        assertThat(resumed.getNewCursorValue()).isEqualTo("11");
+        assertThat(targetName(4)).isEqualTo("fourth");
+        assertThat(count()).isEqualTo(4);
+    }
+
+    @Test
+    void anAllNullWindowHonorsTheOptInScanLimitAndStillAllowsDeletes() throws SQLException {
+        properties.setNullCursorMaxRows(1);
+        TableMeta withSeq = nullableSequenceTable();
+        exec(source, "INSERT INTO ITEMS VALUES (1, 'first', NULL), (2, 'second', NULL)");
+        SyncProgress progress = new SyncProgress();
+        progress.setInitialLoadDone(true);
+        progress.setLastSyncValue("10");
+        var result = service.syncTable(source, target, withSeq,
+                CursorStrategy.identity("SEQ", Types.BIGINT, "nullable cursor"), progress, ctx);
+        assertThat(result.isSkipped()).isTrue();
+        assertThat(result.isDeletionSyncStillValid()).isTrue();
+        assertThat(result.getSkipReason()).contains("null-cursor-max-rows");
+        assertThat(count()).isZero();
+    }
+
+    private TableMeta nullableSequenceTable() throws SQLException {
+        exec(source, "ALTER TABLE ITEMS ADD SEQ BIGINT");
+        exec(target, "ALTER TABLE ITEMS ADD SEQ BIGINT");
+        TableMeta withSeq = new TableMeta();
+        withSeq.setName("ITEMS");
+        withSeq.getColumns().add(column("ID", Types.BIGINT));
+        withSeq.getColumns().add(column("NAME", Types.VARCHAR));
+        var seq = column("SEQ", Types.BIGINT);
+        seq.setNullable(true);
+        withSeq.getColumns().add(seq);
+        withSeq.getPrimaryKeys().add("ID");
+        return withSeq;
     }
 
     @Test

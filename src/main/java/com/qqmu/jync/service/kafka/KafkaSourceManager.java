@@ -5,6 +5,7 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -360,6 +361,47 @@ public class KafkaSourceManager {
                                 SyncLockService.LockHandle lock) {
     }
 
+    /**
+     * Offsets owned by one consumer thread. A failed poll must never rewind a previous
+     * batch or reset an idle partition to LATEST, which would skip concurrent arrivals.
+     */
+    static final class PollOffsets {
+        private final Map<TopicPartition, Long> starts = new LinkedHashMap<>();
+
+        ConsumerRecords<String, String> poll(KafkaConsumer<String, String> consumer) {
+            starts.clear();
+            ConsumerRecords<String, String> records = consumer.poll(Duration.ofMillis(500));
+            for (TopicPartition partition : records.partitions()) {
+                List<ConsumerRecord<String, String>> batch = records.records(partition);
+                if (!batch.isEmpty()) {
+                    starts.put(partition, batch.get(0).offset());
+                }
+            }
+            return records;
+        }
+
+        void rewind(KafkaConsumer<String, String> consumer) {
+            if (starts.isEmpty()) {
+                return;
+            }
+            var partitions = new LinkedHashSet<>(starts.keySet());
+            partitions.retainAll(consumer.assignment());
+            if (partitions.isEmpty()) {
+                return;
+            }
+            Map<TopicPartition, OffsetAndMetadata> committed = consumer.committed(partitions);
+            for (TopicPartition partition : partitions) {
+                OffsetAndMetadata offset = committed.get(partition);
+                // A new group has no durable offset. Replay exactly what this poll read.
+                consumer.seek(partition, offset == null ? starts.get(partition) : offset.offset());
+            }
+        }
+    }
+
+    static String positionOf(ConsumerRecord<String, String> record) {
+        return record.topic() + "-" + record.partition() + "@" + record.offset();
+    }
+
     /** One consumer thread; failures seek back to the committed group position and retry. */
     private final class ConsumerWorker implements Runnable {
 
@@ -376,8 +418,7 @@ public class KafkaSourceManager {
         private volatile KafkaConsumer<String, String> consumer;
         private volatile Instant lastPollAt;
         private volatile String lastError;
-        /** First offset of each partition in the latest poll, used to retry without loss. */
-        private volatile Map<TopicPartition, Long> pollStartOffsets = Map.of();
+        private final PollOffsets pollOffsets = new PollOffsets();
         /**
          * Decode attempts per malformed record, plus records already skipped in the current
          * retry loop. Per record, not one shared slot: a batch can contain several poison
@@ -424,8 +465,6 @@ public class KafkaSourceManager {
                         pollOnce(opened);
                         lastError = null;
                         backoffMs = 1_000L;
-                        // The batch was applied and committed; any skip state is stale.
-                        poison.clear();
                     } catch (WakeupException e) {
                         if (stopped.get()) {
                             break;
@@ -440,8 +479,8 @@ public class KafkaSourceManager {
                         if (stopped.get()) {
                             break;
                         }
-                        lastError = e.getMessage() == null ? e.toString() : e.getMessage();
-                        fail(opened, "error.project.kafkaSource.apply.failed", lastError);
+                        fail(opened, "error.project.kafkaSource.apply.failed",
+                                MqSourceBatch.failureDetail(e));
                     }
                     if (stopped.get()) {
                         break;
@@ -473,28 +512,21 @@ public class KafkaSourceManager {
         }
 
         private void pollOnce(KafkaConsumer<String, String> opened) throws Exception {
-            ConsumerRecords<String, String> records = opened.poll(Duration.ofMillis(500));
+            ConsumerRecords<String, String> records = pollOffsets.poll(opened);
             lastPollAt = Instant.now();
             if (records.isEmpty()) {
                 return;
             }
-            Map<TopicPartition, Long> starts = new LinkedHashMap<>();
-            for (TopicPartition partition : records.partitions()) {
-                starts.put(partition, records.records(partition).get(0).offset());
-            }
-            pollStartOffsets = starts;
             List<MqSourceBatch.Item> items = new ArrayList<>();
             for (ConsumerRecord<String, String> record : records) {
+                String position = positionOf(record);
                 Optional<KafkaSourceEvent> decoded;
                 try {
                     decoded = decoder.decode(record, config);
                     if (decoded.isPresent()) {
                         KafkaSourceEvent event = decoded.get();
                         bindings.checkSchema(event.schema(), event.table());
-                        items.add(new MqSourceBatch.Item(event,
-                                event.op() == KafkaSourceEvent.Op.DELETE
-                                        ? MqSourceBatch.ItemOp.DELETE
-                                        : MqSourceBatch.ItemOp.UPSERT));
+                        items.add(new MqSourceBatch.Item(event, position));
                     }
                 } catch (KafkaSourceFormatException e) {
                     if ("error.project.kafkaSource.schemaConflict".equals(e.messageKey())) {
@@ -502,8 +534,7 @@ public class KafkaSourceManager {
                         // skip one schema's rows silently; fail visibly and retry.
                         throw e;
                     }
-                    String key = record.topic() + "-" + record.partition()
-                            + "@" + record.offset();
+                    String key = "decode:" + position;
                     if (poison.isSkipped(key)) {
                         // Already skipped in this retry loop; another record is still failing.
                         continue;
@@ -515,9 +546,8 @@ public class KafkaSourceManager {
                     // Skipping is deliberate after repeated deterministic failures; the
                     // alternative (seek back forever) keeps every later offset unapplied.
                     log.error("Kafka source project {}: skipping poison record {} after {}"
-                                    + " attempts ({}): {}", project.getId(), key,
-                            attempts, e.messageKey(), e.getMessage());
-                    poison.markSkipped(key);
+                                    + " attempts ({})", project.getId(), position,
+                            attempts, e.messageKey());
                     continue;
                 }
             }
@@ -566,7 +596,10 @@ public class KafkaSourceManager {
                 // quarantining rows against the old binding.
                 List<MqSourceBatch.Group> fresh = MqSourceBatch.group(
                         project.getId(), items, bindings, poison, stopped::get);
-                // One bad row (value too long / constraint violation) must not strand every
+                if (stopped.get()) {
+                    return;
+                }
+                // One bad row (for example a value too long) must not strand every
                 // later offset forever: isolate rows and quarantine it after N attempts.
                 long[] counts = MqSourceBatch.applyIsolating(project, ctx, targets, fresh,
                         poison);
@@ -612,6 +645,7 @@ public class KafkaSourceManager {
             // Target rows are already committed; committing here is the at-least-once point
             // (a crash between the two replays this poll, and the target writes are idempotent).
             opened.commitSync(commits);
+            poison.acknowledge(records, KafkaSourceManager::positionOf);
             List<KafkaSourceOffset> saved = offsets.saveAll(rows);
             if (saved != null) {
                 for (KafkaSourceOffset row : saved) {
@@ -635,25 +669,7 @@ public class KafkaSourceManager {
 
         private void seekToCommitted(KafkaConsumer<String, String> opened) {
             try {
-                for (TopicPartition partition : opened.assignment()) {
-                    // Kafka 4.x removed the single-partition overload; ask for the one-key set.
-                    OffsetAndMetadata committed = opened.committed(java.util.Set.of(partition))
-                            .get(partition);
-                    if (committed != null) {
-                        opened.seek(partition, committed.offset());
-                        continue;
-                    }
-                    Long pollStart = pollStartOffsets.get(partition);
-                    if (pollStart != null) {
-                        // No committed offset yet: retry the exact records this poll read.
-                        // Seeking to the log end here (LATEST) would discard a whole batch.
-                        opened.seek(partition, pollStart);
-                    } else if ("LATEST".equals(config.getKafkaSourceOffsetResetOrDefault())) {
-                        opened.seekToEnd(List.of(partition));
-                    } else {
-                        opened.seekToBeginning(List.of(partition));
-                    }
-                }
+                pollOffsets.rewind(opened);
             } catch (RuntimeException e) {
                 // Without a successful seek the consumer would resume after the failed
                 // records and silently skip them. Stop; the reconciler restarts from the

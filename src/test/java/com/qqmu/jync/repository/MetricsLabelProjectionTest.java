@@ -2,6 +2,7 @@ package com.qqmu.jync.repository;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import java.util.List;
 import java.util.Map;
 import java.util.stream.Collectors;
 
@@ -36,6 +37,24 @@ class MetricsLabelProjectionTest {
                         ProjectRepository.IdAndName::getName));
 
         assertThat(names).containsEntry(project.getId(), "orders");
+    }
+
+    @Test
+    void dashboardReadsOnlyTheRequestedConfigAndItsVersion() {
+        Project project = new Project();
+        project.setName("selected");
+        project.setSyncConfig("{\"tables\":[\"orders\"]}");
+        projectRepository.save(project);
+        Project other = new Project();
+        other.setName("other");
+        projectRepository.saveAndFlush(other);
+
+        assertThat(projectRepository.findSyncConfigsByIdIn(List.of(project.getId())))
+                .singleElement().satisfies(row -> {
+                    assertThat(row.getId()).isEqualTo(project.getId());
+                    assertThat(row.getSyncConfig()).isEqualTo(project.getSyncConfig());
+                    assertThat(row.getUpdatedAt()).isNotNull();
+                });
     }
 
     @Test

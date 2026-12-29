@@ -1,10 +1,14 @@
 package com.qqmu.jync.service.kafka;
 
 import java.sql.SQLException;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.function.BooleanSupplier;
 
 import com.qqmu.jync.dto.SyncConfig;
@@ -29,15 +33,17 @@ final class MqSourceBatch {
     /** Attempts at one malformed record before it is skipped with an ERROR. */
     static final int POISON_SKIP_AFTER = 3;
 
-    enum ItemOp {
-        UPSERT,
-        DELETE
+    /** Keep the broker position through filtering, normalization and layout splits. */
+    record Item(KafkaSourceEvent event, String position) {
     }
 
-    record Item(KafkaSourceEvent event, ItemOp op) {
-    }
-
-    record Group(CdcTableBinding binding, List<Map<String, Object>> rows, boolean delete) {
+    record Group(CdcTableBinding binding, List<Map<String, Object>> rows, boolean delete,
+                 List<String> positions) {
+        Group {
+            if (positions.size() != rows.size()) {
+                throw new IllegalArgumentException("Each MQ row must have a broker position");
+            }
+        }
     }
 
     private MqSourceBatch() {
@@ -76,7 +82,7 @@ final class MqSourceBatch {
             int runEnd = index + 1;
             while (runEnd < items.size()) {
                 Item next = items.get(runEnd);
-                if (!next.op().equals(first.op())
+                if (next.event().op() != first.event().op()
                         || !next.event().table().equalsIgnoreCase(first.event().table())) {
                     break;
                 }
@@ -85,9 +91,9 @@ final class MqSourceBatch {
             CdcTableBinding binding;
             try {
                 binding = bindings.resolve(first.event().table(), first.event().row(),
-                        first.event().pk(), first.op() == ItemOp.UPSERT);
+                        first.event().pk(), first.event().op() == KafkaSourceEvent.Op.UPSERT);
             } catch (KafkaSourceFormatException e) {
-                if (first.op() == ItemOp.DELETE
+                if (first.event().op() == KafkaSourceEvent.Op.DELETE
                         && "error.project.kafkaSource.tableMissing".equals(e.messageKey())) {
                     // The table does not exist yet, so there is no row to delete; a later
                     // UPSERT in the same topic can create it. Skipping keeps a
@@ -112,24 +118,27 @@ final class MqSourceBatch {
                             items.get(end).event().row())) {
                 end++;
             }
-            boolean delete = first.op() == ItemOp.DELETE;
+            boolean delete = first.event().op() == KafkaSourceEvent.Op.DELETE;
             List<Map<String, Object>> rows = new ArrayList<>(end - index);
+            List<String> positions = new ArrayList<>(end - index);
             for (int i = index; i < end; i++) {
-                KafkaSourceEvent event = items.get(i).event();
+                Item item = items.get(i);
+                KafkaSourceEvent event = item.event();
                 try {
                     rows.add(delete ? bindings.normalizeKey(binding, event.row())
                             : bindings.normalize(binding, event.row()));
+                    positions.add(item.position());
                 } catch (KafkaSourceFormatException e) {
                     // The event disagreed with the cached/read layout; rebuild it, and
                     // after repeated failures skip this record instead of looping.
-                    if (!poison.skipNormalization(projectId, delete, binding,
-                            event.pk(), event.row(), e, bindings)) {
+                    if (!poison.skipNormalization(projectId, item.position(), binding,
+                            e, bindings)) {
                         throw e;
                     }
                 }
             }
             if (!rows.isEmpty()) {
-                groups.add(new Group(binding, rows, delete));
+                groups.add(new Group(binding, rows, delete, positions));
             }
             index = end;
         }
@@ -137,94 +146,74 @@ final class MqSourceBatch {
     }
 
     /**
-     * Whether a target failure is a deterministic per-row data/integrity violation (value
-     * too long, NOT NULL/unique/FK/check constraint) rather than a connectivity or
-     * infrastructure error. Only these may be quarantined after repeated attempts.
+     * Only isolate recognized row failures. The same child row can succeed once its parent
+     * arrives. A foreign key error (or an ambiguous integrity state such as 23000) anywhere
+     * in a JDBC batch must override a more specific error on a different row.
      */
     static boolean isDeterministicRowError(Throwable failure) {
-        for (Throwable c = failure; c != null; c = c.getCause() == c ? null : c.getCause()) {
-            if (c instanceof SQLException sql) {
+        if (failure == null) {
+            return false;
+        }
+        boolean rowError = false;
+        Set<Throwable> seen = Collections.newSetFromMap(new IdentityHashMap<>());
+        ArrayDeque<Throwable> pending = new ArrayDeque<>();
+        pending.add(failure);
+        while (!pending.isEmpty()) {
+            Throwable cause = pending.remove();
+            if (!seen.add(cause)) {
+                continue;
+            }
+            if (cause.getCause() != null) {
+                pending.add(cause.getCause());
+            }
+            if (cause instanceof SQLException sql) {
+                if (sql.getNextException() != null) {
+                    pending.add(sql.getNextException());
+                }
                 String state = sql.getSQLState();
-                if (state != null) {
-                    String trimmed = state.trim().toUpperCase(Locale.ROOT);
-                    if (trimmed.startsWith("22") || trimmed.startsWith("23")
-                            || trimmed.startsWith("21")) {
-                        return true;
+                if (state != null && !state.isBlank()) {
+                    state = state.trim();
+                    if (state.startsWith("22") || state.startsWith("21")
+                            || state.equals("23502") || state.equals("23505")
+                            || state.equals("23514")) {
+                        rowError = true;
+                    } else if (state.startsWith("23") || state.startsWith("08")
+                            || state.startsWith("40")) {
+                        return false;
                     }
                 }
             }
-            String message = c.getMessage();
+            String message = cause.getMessage();
             if (message == null) {
                 continue;
             }
             String lower = message.toLowerCase(Locale.ROOT);
+            if (lower.contains("ora-02291") || lower.contains("ora-02292")
+                    || lower.contains("foreign key") || lower.contains("referential integrity")) {
+                return false;
+            }
             if (lower.contains("ora-12899") || lower.contains("ora-01400")
                     || lower.contains("ora-00001") || lower.contains("ora-02290")
-                    || lower.contains("ora-02291") || lower.contains("ora-02292")
                     || lower.contains("data too long") || lower.contains("value too large")
                     || lower.contains("duplicate entry") || lower.contains("duplicate key")
                     || lower.contains("violates unique constraint")
                     || lower.contains("violates not-null constraint")
-                    || lower.contains("violates check constraint")
-                    || lower.contains("violates foreign key constraint")) {
-                return true;
+                    || lower.contains("violates check constraint")) {
+                rowError = true;
             }
         }
-        return false;
+        return rowError;
     }
 
-    static String applyPoisonKey(boolean delete, CdcTableBinding binding,
-                                         Map<String, Object> row) {
-        StringBuilder key = new StringBuilder("apply:").append(delete ? "D:" : "U:");
-        appendField(key, binding.getTable());
-        for (String pk : binding.pkNames()) {
-            appendField(key, pk);
-            appendField(key, poisonValue(row.get(pk)));
+    /** JDBC exception text can include the failing SQL, primary key and complete row. */
+    static String failureDetail(Throwable failure) {
+        for (Throwable c = failure; c != null; c = c.getCause() == c ? null : c.getCause()) {
+            if (c instanceof SQLException sql) {
+                return sql.getClass().getSimpleName() + " SQLState=" + sql.getSQLState()
+                        + " code=" + sql.getErrorCode();
+            }
         }
-        // Include the normalized row content so a corrected event for the same PK is not
-        // mistaken for the quarantined row; sorted keys keep retries byte-identical.
-        key.append(poisonFingerprint(row));
-        return key.toString();
-    }
-
-    static String normalizationPoisonKey(boolean delete, CdcTableBinding binding,
-                                         Map<String, Object> pk, Map<String, Object> row) {
-        StringBuilder key = new StringBuilder("norm:").append(delete ? "D:" : "U:");
-        appendField(key, binding.getTable());
-        key.append(poisonFingerprint(pk)).append(poisonFingerprint(row));
-        return key.toString();
-    }
-
-    private static String poisonFingerprint(Map<String, Object> row) {
-        StringBuilder out = new StringBuilder();
-        java.util.TreeMap<String, Object> sorted = new java.util.TreeMap<>();
-        if (row != null) {
-            row.forEach((k, v) -> {
-                if (k != null) {
-                    sorted.put(k, v);
-                }
-            });
-        }
-        for (Map.Entry<String, Object> entry : sorted.entrySet()) {
-            appendField(out, entry.getKey());
-            appendField(out, poisonValue(entry.getValue()));
-        }
-        return out.toString();
-    }
-
-    private static String poisonValue(Object value) {
-        if (value instanceof byte[] bytes) {
-            return java.util.Base64.getEncoder().encodeToString(bytes);
-        }
-        return String.valueOf(value);
-    }
-
-    private static void appendField(StringBuilder target, String value) {
-        if (value == null) {
-            target.append("N;");
-            return;
-        }
-        target.append(value.length()).append(':').append(value).append(';');
+        return failure.getClass().getSimpleName();
     }
 
     /**
@@ -240,8 +229,10 @@ final class MqSourceBatch {
         long upserts = 0;
         long deletes = 0;
         for (Group group : groups) {
-            for (Map<String, Object> row : group.rows()) {
-                String key = applyPoisonKey(group.delete(), group.binding(), row);
+            for (int i = 0; i < group.rows().size(); i++) {
+                Map<String, Object> row = group.rows().get(i);
+                String position = group.positions().get(i);
+                String key = "apply:" + position;
                 if (poison.isSkipped(key)) {
                     continue;
                 }
@@ -258,15 +249,15 @@ final class MqSourceBatch {
                     }
                     int attempts = poison.incrementAttempts(key);
                     if (attempts < POISON_SKIP_AFTER) {
-                        log.warn("MQ source project {}: row {} failed deterministically"
-                                + " ({}/{}), will retry: {}", project.getId(), key,
-                                attempts, POISON_SKIP_AFTER, e.getMessage());
+                        log.warn("MQ source project {}: record {} table {} failed"
+                                + " ({}/{}), will retry: {}", project.getId(), position,
+                                group.binding().getTable(), attempts, POISON_SKIP_AFTER,
+                                failureDetail(e));
                         throw e;
                     }
-                    log.error("MQ source project {}: skipping row {} after {} deterministic"
-                            + " target failures: {}", project.getId(), key, attempts,
-                            e.getMessage());
-                    poison.markSkipped(key);
+                    log.error("MQ source project {}: skipping record {} table {} after {}"
+                            + " deterministic target failures: {}", project.getId(), position,
+                            group.binding().getTable(), attempts, failureDetail(e));
                     continue;
                 }
                 if (group.delete()) {

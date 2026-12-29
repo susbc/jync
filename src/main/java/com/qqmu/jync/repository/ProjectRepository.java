@@ -123,9 +123,18 @@ public interface ProjectRepository extends JpaRepository<Project, Long> {
             + " from Project p where p.id = :id")
     Optional<Access> findAccessById(@Param("id") Long id);
 
-    /** The config JSON alone, for the dashboard's selected-table count on a cache miss. */
-    @Query("select p.syncConfig from Project p where p.id = :id")
-    String findSyncConfigById(@Param("id") Long id);
+    /** Read the version alongside the JSON in case a project changed since the list query. */
+    interface ConfigView {
+        Long getId();
+
+        java.time.Instant getUpdatedAt();
+
+        String getSyncConfig();
+    }
+
+    @Query("select p.id as id, p.updatedAt as updatedAt, p.syncConfig as syncConfig "
+            + "from Project p where p.id in :ids")
+    List<ConfigView> findSyncConfigsByIdIn(@Param("ids") List<Long> ids);
 
     /** Dropdown + ownership projection; avoids loading the large {@code sync_config} LOB. */
     interface IdNameOwner {

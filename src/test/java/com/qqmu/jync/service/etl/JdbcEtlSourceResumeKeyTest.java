@@ -9,7 +9,11 @@ import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+import java.math.BigDecimal;
+import java.math.BigInteger;
+import java.sql.DriverManager;
 import java.sql.PreparedStatement;
 import java.sql.Timestamp;
 import java.sql.Types;
@@ -20,6 +24,8 @@ import java.time.ZoneOffset;
 import org.junit.jupiter.api.Test;
 
 import com.qqmu.jync.model.DatabaseType;
+import com.qqmu.jync.model.EtlTask;
+import com.qqmu.jync.model.EtlWriteMode;
 
 /**
  * The ETL resume key is stored as the source driver's text rendering of the last copied
@@ -205,6 +211,59 @@ class JdbcEtlSourceResumeKeyTest {
                 DatabaseType.ORACLE);
 
         verify(ps).setLong(1, 42L);
+    }
+
+    @Test
+    void unsignedBigintCheckpointsBindExactlyBeyondTheSignedRange() throws Exception {
+        for (String text : new String[]{"9223372036854775808", "18446744073709551615"}) {
+            var key = JdbcEtlSource.resumeKey(Types.BIGINT, new BigInteger(text), text);
+            assertThat(key.parsable()).isTrue();
+            var checkpoint = new EtlCheckpointValue(Types.BIGINT, key.text());
+            PreparedStatement ps = mock(PreparedStatement.class);
+            JdbcEtlSource.bindResumeKey(ps, checkpoint, DatabaseType.MYSQL);
+            verify(ps).setBigDecimal(1, new BigDecimal(text));
+            assertThat(JdbcEtlSource.resumeKeyLiteral(checkpoint, DatabaseType.IOTDB))
+                    .isEqualTo(text);
+        }
+        for (long value : new long[]{Long.MIN_VALUE, Long.MAX_VALUE}) {
+            PreparedStatement ps = mock(PreparedStatement.class);
+            JdbcEtlSource.bindResumeKey(ps, new EtlCheckpointValue(Types.BIGINT,
+                    Long.toString(value)), DatabaseType.MYSQL);
+            verify(ps).setLong(1, value);
+        }
+    }
+
+    @Test
+    void invalidBigintCannotPassValidationAndFailOnlyOnRestart() {
+        for (String text : new String[]{"18446744073709551616", "-9223372036854775809",
+                "1.5", "1e4", "invalid", ""}) {
+            assertThat(JdbcEtlSource.resumeKey(Types.BIGINT, text, text).parsable())
+                    .as(text).isFalse();
+            assertThatThrownBy(() -> JdbcEtlSource.bindResumeKey(mock(PreparedStatement.class),
+                    new EtlCheckpointValue(Types.BIGINT, text), DatabaseType.MYSQL))
+                    .isInstanceOf(EtlProgramException.class);
+        }
+    }
+
+    @Test
+    void aSavedUnsignedBoundaryResumesAtTheVeryNextInteger() throws Exception {
+        // H2 DECIMAL holds all unsigned values. Simulate an existing MySQL BIGINT marker.
+        try (var connection = DriverManager.getConnection("jdbc:h2:mem:resume_unsigned");
+             var stmt = connection.createStatement()) {
+            stmt.execute("create table src(id decimal(20,0) primary key)");
+            stmt.execute("insert into src values (9223372036854775808), (9223372036854775809)");
+            EtlTask task = new EtlTask();
+            task.setSourceSql("select id from src");
+            task.setWriteMode(EtlWriteMode.APPEND);
+            task.setResumeKeyColumn("id");
+            var saved = new EtlCheckpointValue(Types.BIGINT, "9223372036854775808");
+            try (var source = new JdbcEtlSource(connection, null);
+                 var cursor = source.query(task, saved)) {
+                assertThat(cursor.next()).isTrue();
+                assertThat(cursor.getString(1)).isEqualTo("9223372036854775809");
+                assertThat(cursor.next()).isFalse();
+            }
+        }
     }
 
     /**

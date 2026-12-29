@@ -42,6 +42,21 @@ class ChangeLogAggregationQueryTest {
     @Autowired private ChangeLogRepository repository;
 
     @Test
+    void dashboardTotalsIncludeBothBoundariesAndTreatNullRowsAsZero() {
+        Instant end = BASE.plusSeconds(60);
+        assertThat(repository.activityTotalsBetween(BASE, end)).isEqualTo(new ActivityTotals(0L, 0L));
+        var first = change("orders", ChangeType.INSERT, BASE);
+        first.setAffectedRows(4);
+        repository.save(first);
+        repository.save(change("orders", ChangeType.UPDATE, end));
+        repository.save(change("orders", ChangeType.INSERT, BASE.minusSeconds(1)));
+        repository.save(change("orders", ChangeType.INSERT, end.plusSeconds(1)));
+        repository.flush();
+
+        assertThat(repository.activityTotalsBetween(BASE, end)).isEqualTo(new ActivityTotals(2L, 4L));
+    }
+
+    @Test
     void theMinuteCurveYieldsOneRowPerBucketAndType() {
         repository.save(change("orders", ChangeType.INSERT, BASE.plusSeconds(5)));
         repository.save(change("orders", ChangeType.INSERT, BASE.plusSeconds(40)));

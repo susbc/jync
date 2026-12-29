@@ -23,6 +23,8 @@ import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import com.qqmu.jync.config.SyncProperties;
 import com.qqmu.jync.dto.ColumnRule;
@@ -432,6 +434,84 @@ class DataSyncServiceDeletionsTest {
         keyless.setPrimaryKeys(List.of());
         assertThat(service.deletionDetectionSkipReason(keyless, new SyncConfig()))
                 .contains("primary key");
+    }
+
+    @ParameterizedTest
+    @ValueSource(longs = {2, 25_000})
+    void deletionDistinguishesMicrosecondsWithinACompositeKey(long estimate) throws SQLException {
+        for (Connection conn : List.of(source, target)) {
+            exec(conn, "CREATE TABLE EVENTS (SITE INT, TS TIMESTAMP(6), PRIMARY KEY (SITE, TS))");
+            exec(conn, "INSERT INTO EVENTS VALUES (1, TIMESTAMP '2026-01-01 00:00:00.123001'),"
+                    + " (2, TIMESTAMP '2026-01-01 00:00:00.123002')");
+        }
+        exec(target, "INSERT INTO EVENTS VALUES (1, TIMESTAMP '2026-01-01 00:00:00.123002')");
+
+        TableMeta events = table("EVENTS", List.of("SITE", "TS"), estimate);
+        int deleted = service(chunkedProperties()).syncDeletions(source, target, events, ctx);
+
+        assertThat(deleted).isOne();
+        assertThat(count("EVENTS")).isEqualTo(2);
+        assertThat(has("EVENTS", "SITE = 1 AND TS = TIMESTAMP '2026-01-01 00:00:00.123002'"))
+                .isFalse();
+    }
+
+    @ParameterizedTest
+    @ValueSource(longs = {1, 25_000})
+    void aRoundedTimestampKeyIsNeverDeletedAsMissing(long estimate) throws SQLException {
+        exec(source, "CREATE TABLE EVENTS (TS TIMESTAMP(6) PRIMARY KEY)");
+        exec(target, "CREATE TABLE EVENTS (TS TIMESTAMP(3) PRIMARY KEY)");
+        for (Connection conn : List.of(source, target)) {
+            exec(conn, "INSERT INTO EVENTS VALUES (TIMESTAMP '2026-01-01 00:00:00.123001')");
+        }
+
+        int deleted = service(chunkedProperties()).syncDeletions(source, target,
+                table("EVENTS", "TS", estimate), ctx);
+
+        assertThat(deleted).isZero();
+        assertThat(count("EVENTS")).isOne();
+    }
+
+    @Test
+    void aWiderTargetKeepsTheSharedKeyButDeletesUnmatchedFractions() throws SQLException {
+        exec(source, "CREATE TABLE EVENTS (TS TIMESTAMP(3) PRIMARY KEY)");
+        exec(target, "CREATE TABLE EVENTS (TS TIMESTAMP(6) PRIMARY KEY)");
+        for (Connection conn : List.of(source, target)) {
+            exec(conn, "INSERT INTO EVENTS VALUES (TIMESTAMP '2026-01-01 00:00:00.123')");
+        }
+        exec(target, "INSERT INTO EVENTS VALUES (TIMESTAMP '2026-01-01 00:00:00.123001')");
+
+        int deleted = service.syncDeletions(source, target, table("EVENTS", "TS", 1), ctx);
+
+        assertThat(deleted).isOne();
+        assertThat(has("EVENTS", "TS = TIMESTAMP '2026-01-01 00:00:00.123'")).isTrue();
+    }
+
+    @ParameterizedTest
+    @ValueSource(longs = {1, 25_000})
+    void aTextKeyConvertedToARoundedTimestampCannotBeDeleted(long estimate) throws SQLException {
+        exec(source, "CREATE TABLE EVENTS (TS VARCHAR(32) PRIMARY KEY)");
+        exec(target, "CREATE TABLE EVENTS (TS TIMESTAMP(3) PRIMARY KEY)");
+        for (Connection conn : List.of(source, target)) {
+            exec(conn, "INSERT INTO EVENTS VALUES ('2026-01-01 00:00:00.123001')");
+        }
+
+        int deleted = service(chunkedProperties()).syncDeletions(source, target,
+                table("EVENTS", "TS", estimate), ctx);
+
+        assertThat(deleted).isZero();
+        assertThat(count("EVENTS")).isOne();
+    }
+
+    @Test
+    void temporalKeyPartsAgreeAcrossDriversAndRetainNanoseconds() {
+        Timestamp stamp = Timestamp.valueOf("2026-11-21 21:06:00.123456789");
+        assertThat(DataSyncService.keyPartOf(stamp))
+                .isEqualTo(DataSyncService.keyPartOf(stamp.toLocalDateTime()))
+                .isEqualTo(DataSyncService.keyPartOf(stamp.toInstant()))
+                .isEqualTo(DataSyncService.keyPartOf(
+                        stamp.toInstant().atOffset(java.time.ZoneOffset.UTC)))
+                .isEqualTo(DataSyncService.keyPartOf("2026-11-21 21:06:00.123456789"))
+                .isNotEqualTo(DataSyncService.keyPartOf("2026-11-21 21:06:00.123456788"));
     }
 
     @Test

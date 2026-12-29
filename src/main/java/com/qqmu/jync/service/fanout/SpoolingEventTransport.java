@@ -4,8 +4,11 @@ import java.io.IOException;
 import java.io.RandomAccessFile;
 import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
+import java.nio.file.StandardOpenOption;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
@@ -15,15 +18,15 @@ import lombok.extern.slf4j.Slf4j;
 import tools.jackson.databind.ObjectMapper;
 
 /**
- * Disk-backed fan-out transport: every target has an append-only JSON-lines spool and its own
+ * Disk-backed fan-out transport: every target has a length-prefixed spool and its own
  * acknowledged offset. The capture appends without waiting for a consumer, so a slow target
  * no longer blocks the others; the per-target byte cap is the safety valve that turns a
  * permanently dead target into a visible error instead of a full disk.
  *
  * <p>The spool is a transport, not a system of record: a crash may replay from the last
- * acknowledged offset, which is safe because target writes are idempotent upserts. Compaction
- * (rewriting the file after the offset moves) is left for the operational phase; the cap and
- * monitoring make a runaway file visible first.
+ * acknowledged offset, which is safe because target writes are idempotent upserts. A drained
+ * spool is truncated. A busy one sheds its acknowledged prefix only when an append needs
+ * that space, keeping the ordinary acknowledgement path independent of the backlog size.
  */
 @Slf4j
 public final class SpoolingEventTransport implements BatchEventTransport {
@@ -40,6 +43,66 @@ public final class SpoolingEventTransport implements BatchEventTransport {
         this.maxBytesPerTarget = maxBytesPerTarget;
         this.mapper = mapper;
         Files.createDirectories(directory);
+    }
+
+    /** The log may still include acknowledged records until the next compaction. */
+    public record Usage(long fileBytes, long pendingBytes) {
+    }
+
+    /** Read-only status snapshot. Only the subscriber may complete a pending log swap. */
+    public static Usage usage(Path directory, String group) {
+        long size = 0L;
+        try {
+            Path logPath = directory.resolve(group + ".log");
+            if (Files.exists(logPath)) {
+                size = Files.size(logPath);
+                StoredOffset stored = StoredOffset.read(directory.resolve(group + ".offset"));
+                return new Usage(size, size - stored.position(size));
+            }
+        } catch (IOException | NumberFormatException e) {
+            // The subscription replays from the beginning when the offset is unreadable.
+            log.debug("Could not read the fan-out spool status for '{}': {}", group, e.toString());
+        }
+        return new Usage(size, size);
+    }
+
+    /** Zero beforeSwap denotes the original, plain decimal offset format. */
+    private record StoredOffset(long ack, long beforeSwap) {
+        static StoredOffset read(Path path) throws IOException {
+            if (!Files.exists(path)) {
+                return new StoredOffset(0, 0);
+            }
+            String value = Files.readString(path).trim();
+            if (!value.startsWith("compact:")) {
+                return new StoredOffset(Long.parseLong(value), 0);
+            }
+            String[] parts = value.split(":", -1);
+            if (parts.length != 3) {
+                throw new IOException("malformed compaction marker");
+            }
+            long size = Long.parseLong(parts[1]);
+            long ack = Long.parseLong(parts[2]);
+            if (ack <= 0 || ack > size) {
+                throw new IOException("invalid compaction offset");
+            }
+            return new StoredOffset(ack, size);
+        }
+
+        long position(long length) throws IOException {
+            // No append can intervene between the marker and the final offset reset.
+            // The atomic rename leaves exactly one of two distinct file lengths.
+            if (beforeSwap == 0) {
+                // A stale offset from a drained log must not skip a new, shorter batch.
+                return ack < 0 || ack > length ? 0 : ack;
+            }
+            if (length == beforeSwap) {
+                return ack;
+            }
+            if (length == beforeSwap - ack) {
+                return 0;
+            }
+            throw new IOException("unexpected spool size after compaction");
+        }
     }
 
     @Override
@@ -216,7 +279,8 @@ public final class SpoolingEventTransport implements BatchEventTransport {
         private final String group;
         private final Path logPath;
         private final Path offsetPath;
-        private final RandomAccessFile spool;
+        private final Path compactPath;
+        private RandomAccessFile spool;
         /**
          * Cached file length, maintained under the same monitor as every append/ack. The
          * baseline publishes one event per row and used to call {@code spool.length()} (a
@@ -236,18 +300,20 @@ public final class SpoolingEventTransport implements BatchEventTransport {
             this.group = group;
             this.logPath = directory.resolve(group + ".log");
             this.offsetPath = directory.resolve(group + ".offset");
+            this.compactPath = directory.resolve(group + ".log.tmp");
             // A crash between the tmp write and the atomic rename leaves one orphan beside
             // the offset file; nothing ever reads it again, so drop it at open.
             Files.deleteIfExists(
                     offsetPath.resolveSibling(offsetPath.getFileName() + ".tmp"));
+            // Only the atomic rename makes a staged suffix authoritative.
+            Files.deleteIfExists(compactPath);
             this.spool = new RandomAccessFile(logPath.toFile(), "rw");
             // Any failure after the handle is open (length reads, truncation, offset write)
             // must close it: subscribe() only wraps the exception, and a half-built
             // subscription never reaches the list transport.close() walks — one leaked
             // descriptor per failed retry until "too many open files".
             try {
-                long ack = readOffset();
-                this.ackPosition = Math.min(ack, spool.length());
+                this.ackPosition = readOffset();
                 this.readPosition = ackPosition;
                 // A .failed marker means this target missed events and the consumer is about
                 // to re-baseline. The file is often already at its cap, so keeping it would
@@ -256,10 +322,10 @@ public final class SpoolingEventTransport implements BatchEventTransport {
                 if (Files.exists(directory.resolve(group + ".failed"))) {
                     log.warn("Fan-out spool for target '{}' failed earlier; resetting its"
                             + " {} byte(s) for the pending re-baseline", group, spool.length());
+                    writeOffset("0");
                     spool.setLength(0);
                     this.ackPosition = 0L;
                     this.readPosition = 0L;
-                    Files.writeString(offsetPath, "0");
                 }
                 truncateIncompleteTail();
                 this.size = spool.length();
@@ -321,16 +387,57 @@ public final class SpoolingEventTransport implements BatchEventTransport {
             }
         }
 
-        private long readOffset() {
+        private long readOffset() throws IOException {
+            StoredOffset stored;
             try {
-                if (!Files.exists(offsetPath)) {
-                    return 0L;
-                }
-                return Long.parseLong(Files.readString(offsetPath).trim());
+                stored = StoredOffset.read(offsetPath);
             } catch (IOException | NumberFormatException e) {
                 log.warn("Fan-out spool offset '{}' unreadable; replaying from the start: {}",
                         group, e.toString());
                 return 0L;
+            }
+            long recovered = stored.position(spool.length());
+            if (stored.beforeSwap() > 0 || recovered != stored.ack()) {
+                writeOffset(Long.toString(recovered));
+            }
+            return recovered;
+        }
+
+        /**
+         * Run only under appendFrame's lock. Staging costs one extra copy of the unacked
+         * suffix on disk, never a backlog-sized heap buffer. Do not overwrite the original
+         * in place: on a crash the worker must still be able to replay every unacked row,
+         * including rows already polled into its transaction buffer.
+         */
+        private void compact() throws IOException {
+            try {
+                try (FileChannel target = FileChannel.open(compactPath,
+                        StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE)) {
+                    long position = ackPosition;
+                    while (position < size) {
+                        long copied = spool.getChannel().transferTo(position, size - position,
+                                target);
+                        if (copied == 0) {
+                            throw new IOException("could not copy fan-out spool suffix for " + group);
+                        }
+                        position += copied;
+                    }
+                    target.force(true);
+                }
+                // Record both possible layouts before the swap. Never fall back to a
+                // non-atomic log replacement: a torn copy could look like a valid tail.
+                writeOffset("compact:" + size + ":" + ackPosition);
+                spool.close();
+                Files.move(compactPath, logPath, StandardCopyOption.ATOMIC_MOVE,
+                        StandardCopyOption.REPLACE_EXISTING);
+                forceDirectory(directory);
+                writeOffset("0");
+                spool = new RandomAccessFile(logPath.toFile(), "rw");
+                size -= ackPosition;
+                readPosition -= ackPosition;
+                ackPosition = 0L;
+            } finally {
+                Files.deleteIfExists(compactPath);
             }
         }
 
@@ -340,24 +447,27 @@ public final class SpoolingEventTransport implements BatchEventTransport {
                 throw new IllegalStateException("subscription '" + group + "' is closed");
             }
             try {
-                long current = size;
-                if (current + frameLength > maxBytesPerTarget) {
+                long pending = size - ackPosition;
+                if (pending + frameLength > maxBytesPerTarget) {
                     throw new IllegalStateException("fan-out spool for target '" + group
                             + "' reached its " + maxBytesPerTarget + "-byte cap; the target is"
                             + " too far behind (or dead) — fix it, then restart the group");
                 }
-                if (!capWarned && current > maxBytesPerTarget * 4 / 5) {
-                    capWarned = true;
-                    log.warn("Fan-out spool for target '{}' passed 80% of its {}-byte cap"
-                            + " ({} byte(s)); the target is falling behind", group,
-                            maxBytesPerTarget, current);
+                if (size + frameLength > maxBytesPerTarget) {
+                    compact();
                 }
-                spool.seek(current);
+                spool.seek(size);
                 spool.write(frame, 0, frameLength);
                 // Durable before the capture advances its persisted anchor: a crash after
                 // the position write must not leave a torn/missing spool record.
                 spool.getFD().sync();
-                size = current + frameLength;
+                size += frameLength;
+                if (!capWarned && size - ackPosition > maxBytesPerTarget * 4 / 5) {
+                    capWarned = true;
+                    log.warn("Fan-out spool for target '{}' passed 80% of its {}-byte cap"
+                            + " ({} bytes pending, {} bytes on disk)", group,
+                            maxBytesPerTarget, size - ackPosition, size);
+                }
                 // Wake a poller parked on the end of the file; without this every target
                 // worker would busy-spin at EOF instead of sleeping between records.
                 notifyAll();
@@ -450,52 +560,58 @@ public final class SpoolingEventTransport implements BatchEventTransport {
             }
         }
 
+        /** Durably publish an acknowledgement or the transient log swap marker. */
+        private void writeOffset(String value) throws IOException {
+            Path tmp = offsetPath.resolveSibling(offsetPath.getFileName() + ".tmp");
+            try {
+                ByteBuffer bytes = StandardCharsets.UTF_8.encode(value);
+                try (FileChannel channel = FileChannel.open(tmp, StandardOpenOption.CREATE,
+                        StandardOpenOption.WRITE, StandardOpenOption.TRUNCATE_EXISTING)) {
+                    while (bytes.hasRemaining()) {
+                        channel.write(bytes);
+                    }
+                    channel.force(true);
+                }
+                try {
+                    Files.move(tmp, offsetPath, StandardCopyOption.REPLACE_EXISTING,
+                            StandardCopyOption.ATOMIC_MOVE);
+                } catch (java.nio.file.AtomicMoveNotSupportedException noAtomic) {
+                    Files.move(tmp, offsetPath, StandardCopyOption.REPLACE_EXISTING);
+                }
+                forceDirectory(directory);
+            } catch (IOException e) {
+                try {
+                    Files.deleteIfExists(tmp);
+                } catch (IOException cleanup) {
+                    e.addSuppressed(cleanup);
+                }
+                throw e;
+            }
+        }
+
         @Override
         public synchronized void ack(ChangeEvent event) {
             if (event == null) {
                 return;
             }
-            ackPosition = readPosition;
             try {
-                // A crash mid-write must not leave a half-number offset file: write beside
-                // it and rename atomically, falling back to a plain replace where the file
-                // system refuses atomic moves.
-                Path tmp = offsetPath.resolveSibling(offsetPath.getFileName() + ".tmp");
-                byte[] offsetBytes = Long.toString(ackPosition)
-                        .getBytes(java.nio.charset.StandardCharsets.UTF_8);
-                try (FileChannel channel = FileChannel.open(tmp,
-                        java.nio.file.StandardOpenOption.CREATE,
-                        java.nio.file.StandardOpenOption.WRITE,
-                        java.nio.file.StandardOpenOption.TRUNCATE_EXISTING)) {
-                    channel.write(ByteBuffer.wrap(offsetBytes));
-                    channel.force(true);
-                }
-                try {
-                    Files.move(tmp, offsetPath, java.nio.file.StandardCopyOption.REPLACE_EXISTING,
-                            java.nio.file.StandardCopyOption.ATOMIC_MOVE);
-                } catch (java.nio.file.AtomicMoveNotSupportedException noAtomic) {
-                    Files.move(tmp, offsetPath, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
-                }
-                forceDirectory(directory);
-                // Caught up: the whole file is acknowledged, so truncating it cannot drop
-                // unread events and keeps a long-running spool from growing forever.
-                if (ackPosition == size && ackPosition > 0) {
+                if (readPosition == size && readPosition > 0) {
+                    // Reset durably before reusing byte zero. A crash before truncation
+                    // can replay committed events, but cannot skip a new batch.
+                    writeOffset("0");
                     spool.setLength(0);
                     size = 0;
                     readPosition = 0;
                     ackPosition = 0;
-                    Files.writeString(offsetPath, "0");
+                } else {
+                    // Only a durable acknowledgement allows the publisher to reclaim space.
+                    writeOffset(Long.toString(readPosition));
+                    ackPosition = readPosition;
                 }
-                if (capWarned && size < maxBytesPerTarget / 2) {
+                if (capWarned && size - ackPosition < maxBytesPerTarget / 2) {
                     capWarned = false;
                 }
             } catch (IOException e) {
-                try {
-                    Files.deleteIfExists(
-                            offsetPath.resolveSibling(offsetPath.getFileName() + ".tmp"));
-                } catch (IOException cleanup) {
-                    e.addSuppressed(cleanup);
-                }
                 throw new IllegalStateException("could not persist the fan-out offset for '"
                         + group, e);
             }
