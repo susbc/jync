@@ -4,6 +4,8 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 import java.time.Instant;
 
+import jakarta.persistence.EntityManager;
+
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.data.jpa.test.autoconfigure.DataJpaTest;
@@ -17,14 +19,19 @@ class ProjectAutoSyncCasTest {
 
     @Autowired private ProjectRepository projects;
     @Autowired private JdbcTemplate jdbc;
+    @Autowired private EntityManager entityManager;
 
     @Test
     void updateOnlySucceedsWhileTheRowTimestampMatchesTheReadSnapshot() {
         Project project = new Project();
         project.setName("prod");
         project = projects.saveAndFlush(project);
+        // @PrePersist can leave nanoseconds on the managed entity. Read the actual
+        // TIMESTAMP(6) snapshot before comparing it, just as auto-sync does.
+        entityManager.refresh(project);
         Instant expected = project.getUpdatedAt();
-        Instant firstWrite = Instant.now().plusSeconds(1);
+        // Exercise sub-microsecond rounding even on hosts with a microsecond clock.
+        Instant firstWrite = expected.plusSeconds(1).plusNanos(789);
 
         assertThat(projects.compareAndSetSyncConfig(project.getId(), expected, firstWrite,
                 "{\"autoSyncKnownTables\":[\"A\"]}")).isEqualTo(1);
