@@ -139,8 +139,11 @@ JYNC_RUN_BENCH=1 bash scripts/pre-release-check.sh
 - 历史容器套件的五个类各自运行。并行增量、故障注入和 BINARY COPY 使用双 PostgreSQL 16 或双 MySQL 8.4，单实例回退单独运行。BINARY COPY 的这个组合覆盖 PostgreSQL 到 PostgreSQL。
 - `IncrementalBulkStagingIT` 按方法分到 PostgreSQL、MySQL、Oracle、SQL Server、达梦和崖山任务。金仓任务另起 MongoDB，崖山任务包含 YStream。
 - Doris 和 Elasticsearch SQL 各自建源库和 PostgreSQL 目标。Elasticsearch 在临时单节点使用内置试用许可，脚本下载同版本的官方 SQL JDBC 驱动并校验 SHA-512。
+- GaussDB 任务创建 A、PG 两个兼容库并开启逻辑复制，单独下载和校验外置 JDBC 驱动。它与历史容器中的 openGauss 分开验证。
 
 每个任务的 Summary 列出 Surefire 实际执行数、失败数、错误数和跳过数。缺少报告、零执行、跳过或失败都会导致任务失败，同组其余测试类继续执行。
+
+留空 `suites` 会运行全部任务。修复后可用任务名组成的 JSON 数组单独复验，例如 `gh workflow run extended-matrix.yml --ref main -f 'suites=["kingbase","gaussdb"]'`。
 
 **首次使用 fork 时**，请先检查 `.github/workflows/` 中的工作流，再打开自己仓库的 **Actions** 页面，按提示启用工作流。推送后核对运行记录的提交 SHA 和触发事件 `push`。手动运行的事件为 `workflow_dispatch`，无法据此确认自动触发已生效。
 

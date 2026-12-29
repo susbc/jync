@@ -10,6 +10,7 @@ cleanup() {
 trap cleanup EXIT
 
 password="Jc7$(openssl rand -hex 12)"
+if [[ ${1:-} == yashan ]]; then password+='#'; fi
 if [[ ${GITHUB_ACTIONS:-} == true ]]; then echo "::add-mask::$password"; fi
 
 wait_for_startup() {

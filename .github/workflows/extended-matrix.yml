@@ -2,6 +2,11 @@ name: Extended verification matrix
 
 on:
   workflow_dispatch:
+    inputs:
+      suites:
+        description: 'Optional job names as a JSON array, e.g. ["mysql","gaussdb"]. Leave blank for all.'
+        type: string
+        required: false
 
 permissions:
   contents: read
@@ -14,23 +19,13 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        suite:
-          - MysqlToOracleIT
-          - PostgresToOpenGaussIT
-          - SqlServerToOpenGaussIT
-          - OracleTargetIdentityIT
-          - MetadataStorePostgresIT
-          - parallel
-          - mysql
-          - fallback
-          - binary
-          - oracle
-          - sqlserver
-          - doris
-          - elasticsearch
-          - dm
-          - kingbase
-          - yashan
+        suite: >-
+          ${{ fromJSON(inputs.suites || '[
+            "MysqlToOracleIT", "PostgresToOpenGaussIT", "SqlServerToOpenGaussIT",
+            "OracleTargetIdentityIT", "MetadataStorePostgresIT",
+            "parallel", "mysql", "fallback", "binary", "oracle", "sqlserver",
+            "doris", "elasticsearch", "dm", "kingbase", "yashan", "gaussdb"
+          ]') }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -46,11 +41,13 @@ jobs:
         run: |
           docker info >/dev/null
           case "$SUITE" in
-            *IT) bash scripts/ci/run-it.sh "$SUITE" ;;
+            MysqlToOracleIT|PostgresToOpenGaussIT|SqlServerToOpenGaussIT|OracleTargetIdentityIT|MetadataStorePostgresIT)
+              bash scripts/ci/run-it.sh "$SUITE" ;;
             parallel|mysql|fallback|binary) bash scripts/ci/relational.sh "$SUITE" ;;
             oracle|sqlserver) bash scripts/ci/staging.sh "$SUITE" ;;
             doris|elasticsearch) bash scripts/ci/search.sh "$SUITE" ;;
             dm) bash scripts/ci/dm.sh ;;
             kingbase|yashan) bash scripts/ci/vendor.sh "$SUITE" ;;
+            gaussdb) bash scripts/ci/gaussdb.sh ;;
             *) exit 2 ;;
           esac
